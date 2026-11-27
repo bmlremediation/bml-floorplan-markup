@@ -10,8 +10,17 @@ import iconSplitAcDecomm from "./assets/icon_split_ac_decommission.png";
 import iconAfd from "./assets/icon_afd.png";
 import iconDehum from "./assets/icon_dehumidifier.png";
 import iconDrymatic from "./assets/icon_drymatic_boost.png";
+// v7.8 — window-type AC marker (item 7) and the five assessment-finding markers (item 3)
+import iconWindowAc from "./assets/icon_window_ac.svg";
+import iconFindMoisture from "./assets/icon_finding_moisture.svg";
+import iconFindAir from "./assets/icon_finding_fungal_room_air.svg";
+import iconFindCavity from "./assets/icon_finding_fungal_cavity.svg";
+import iconFindSurface from "./assets/icon_finding_fungal_surface.svg";
+import iconFindThermal from "./assets/icon_finding_thermal.svg";
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
-         FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty } from "./quantities.js";
+         FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
+         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge } from "./quantities.js";
+import { toolForKey, isTypingTarget, buildChangeRequest } from "./appTools.js";
 
 const FILL_OPACITY = 0.35;
 
@@ -48,10 +57,15 @@ const CAB_HEIGHTS = [
 // concern and are attached here.
 const MARKER_ICONS = {
   split_ac_decon_insitu: iconSplitAcInsitu, split_ac_decommission: iconSplitAcDecomm,
-  afd: iconAfd, dehumidifier: iconDehum, drymatic_boost: iconDrymatic,
+  afd: iconAfd, dehumidifier: iconDehum, drymatic_boost: iconDrymatic, window_ac: iconWindowAc,
+  finding_moisture: iconFindMoisture, finding_fungal_room_air: iconFindAir, finding_fungal_cavity: iconFindCavity,
+  finding_fungal_surface: iconFindSurface, finding_thermal: iconFindThermal,
 };
 const MARKER_KINDS = MARKER_KINDS_BASE.map((k) => ({ ...k, icon: MARKER_ICONS[k.id] }));
-const markerKindById = (id) => MARKER_KINDS.find((k) => k.id === id);
+const FINDING_KINDS = FINDING_KINDS_BASE.map((k) => ({ ...k, icon: MARKER_ICONS[k.id], finding: true }));
+// Placement, drawing and hit-testing treat both families the same; only equipment ever counts.
+const ALL_MARKER_KINDS = [...MARKER_KINDS, ...FINDING_KINDS];
+const markerKindById = (id) => ALL_MARKER_KINDS.find((k) => k.id === id);
 // v7.3 — markers have a fixed PLAN size, not a fixed screen size. v7.0 rendered them at 26
 // screen px, so zooming out on a large plan made them swallow rooms and walls, and the export
 // sized them off the image width (worse again). A marker now occupies MARKER_SIZE_M of real
@@ -101,6 +115,10 @@ export default function App() {
   const [cabHgt, setCabHgt] = useState("");        // default cabH for NEW cabinetry shapes: "" | "0.9" | "2.1" | "2.4" | "custom"
   const [cabHgtCustom, setCabHgtCustom] = useState("");
   const [floorCov, setFloorCov] = useState(() => (floorCovById(loadUiPrefs().floorCov) ? loadUiPrefs().floorCov : ""));    // default covering for NEW floor-strip shapes ("" = not chosen)
+  const [containMethod, setContainMethod] = useState("zip_wall");   // v7.8 item 6 — default for NEW containment lines
+  const [noDims, setNoDims] = useState(false);                      // v7.8 item 4 — Tier 1 no-dimensions overlay export (default off)
+  const [requestOpen, setRequestOpen] = useState(false);            // v7.8 item 2 — "Request a change" dialog
+  const [requestText, setRequestText] = useState("");
   const [isolate, setIsolate] = useState(false);   // v7.1 — dim every room except the active one (cosmetic only)
   const [jobQuery, setJobQuery] = useState("");    // v7.1 — home-screen job filter
   // shapes
@@ -174,7 +192,7 @@ export default function App() {
   const setScale = (v) => patchFloor(activeFloor, (f) => ({ scale: typeof v === "function" ? v(f.scale) : v }));
   // v7.5 — all quantity maths lives in quantities.js (pure; shared with the headless re-export).
   const Q = makeQuantities({ jobName, rooms, shapes, markers, floors, activeFloor, property });
-  const { scaleOf, wallInsulationOn, fmt, roomCH, lenOf, cabHOf, qtyOf, shapeLabel, roomRows, computePropertyTotals,
+  const { scaleOf, wallInsulationOn, fmt, roomCH, qtyOf, shapeLabel, roomRows, computePropertyTotals,
           computeInsulationRemoval, computeEquipment, round2, buildExport } = Q;
 
   // ---------- home: load job index ----------
@@ -495,7 +513,8 @@ export default function App() {
             ...(cat.id === "floor_strip" ? { floorCov } : {}) }
         : { id: nid(), type: "line", cat: cat.id, room: roomForShape, floorId: activeFloor, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
             ...(cat.id === "wall_strip" ? { hgt: wallHgt, cornice: wallCornice, skirting: wallSkirting, skirtingOnly: wallSkirtingOnly,
-                                           insulationRemoval: wallInsulation && !wallSkirtingOnly } : {}) };
+                                           insulationRemoval: wallInsulation && !wallSkirtingOnly } : {}),
+            ...(cat.id === "containment" ? { containMethod } : {}) };   // v7.8 item 6
       setShapes((a) => [...a, s]);
       drag.current = { mode: "new", id: s.id, sx: pt.x, sy: pt.y };
       return;
@@ -604,6 +623,9 @@ export default function App() {
       }
       // v7.1 — Escape: drop the selection and return to the Select tool
       if (e.key === "Escape" && !isTyping(e)) { setSelId(null); setSelMarkerId(null); setMeasure(null); setTool("select"); }
+      // v7.8 item 1 (Jordan 27 Nov 2026) — S = Select / edit (selection kept), P = Pan
+      const kt = toolForKey(e);
+      if (kt) { e.preventDefault(); setTool(kt); }
       // v7.1 — arrow keys nudge the selected shape/marker by 1 SCREEN px (Shift = 10)
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && (selId || selMarkerId) && !isTyping(e)) {
         e.preventDefault();
@@ -631,7 +653,7 @@ export default function App() {
     window.addEventListener("keydown", kd); window.addEventListener("keyup", ku);
     return () => { window.removeEventListener("keydown", kd); window.removeEventListener("keyup", ku); };
   }, [selId, selMarkerId, pushUndo, zoom]);
-  const isTyping = (e) => ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName);
+  const isTyping = (e) => isTypingTarget(e.target);
 
   // hit tests
   // v7.3 — marker size in IMAGE px from the floor's scale (fixed real-world footprint), with a
@@ -755,8 +777,8 @@ export default function App() {
 
 
 
-  const downloadFile = (filename, text) => {
-    const blob = new Blob([text], { type: "application/json" });
+  const downloadFile = (filename, text, type = "application/json") => {
+    const blob = new Blob([text], { type });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url; a.download = filename;
@@ -775,31 +797,8 @@ export default function App() {
     const n = parseInt(h.length === 3 ? h.split("").map((x) => x + x).join("") : h, 16);
     return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
   };
-  // Legend quantities must match what the QUOTE says, or the image recreates the confusion it
-  // exists to remove: Condition 2 is the NET, cabinetry is FACE, containment is a count.
-  const scopeLegendEntries = (fid, fShapes) => {
-    const rowsF = roomRows().filter((r) => r.floorId === fid);
-    const out = [];
-    for (const c of LEFT_BAR_CATS) {   // v7.5 item 2 — legend follows the left-bar order
-      const cs = fShapes.filter((s) => s.cat === c.id);
-      if (!cs.length) continue;
-      const sum = (arr, fn) => arr.reduce((a, s) => a + (fn(s) || 0), 0);
-      let text;
-      if (c.id === "containment") text = `${cs.length} ×`;
-      else if (c.id === "condition2") text = `${fmt(round2(rowsF.reduce((a, r) => a + (r.counts.condition2 || 0), 0)))} m² net`;
-      // Cabinetry with no height set computes 0. Printing a confident "0.00 m²" onto a figure
-      // that goes out with a quote is how a scope silently loses a line — say so instead.
-      else if (c.id === "cabinetry") text = cs.some((s) => !cabHOf(s))
-        ? "height not set ⚠" : `${fmt(round2(sum(cs, qtyOf)))} m² face`;
-      else if (c.id === "wall_strip") text = `${fmt(round2(sum(cs, qtyOf)))} m² · ${fmt(round2(sum(cs.filter((s) => !s.skirtingOnly), lenOf)))} Lm`;
-      else text = `${fmt(round2(sum(cs, qtyOf)))} m²`;
-      out.push({ color: c.color, kind: c.kind, label: c.label, text });
-      // v7.5 item 3 — the insulation-flagged wall strip gets its own swatch variant + line
-      const ins = c.id === "wall_strip" ? cs.filter(wallInsulationOn) : [];
-      if (ins.length) out.push({ color: c.color, kind: "line", insulation: true, label: "Wall strip + cavity insulation removal", text: `${fmt(round2(sum(ins, qtyOf)))} m²` });
-    }
-    return out;
-  };
+  // v7.8 — the legend builders live in quantities.js (scopeLegendEntries / markerLegendEntries) so
+  // the no-dimensions export (item 4) is testable headlessly.
   // v7.0 item 2 — one image PER OVERLAY plus the combined. Where transparent fills overlap on
   // the combined image the colours blend, shapes disappear and the legend stops matching what
   // is visible; a single-layer image has no blending and its legend is exact by construction.
@@ -808,27 +807,28 @@ export default function App() {
     const el = new Image();
     el.onload = () => res(el); el.onerror = rej; el.src = src;
   });
-  const renderScopeBlob = async (overlay) => {
+  const renderScopeBlob = async (overlay, { noDims: nd = false } = {}) => {
     const fid = activeFloor;
     const fRec = activeFloorRec;
     const allShapes = shapes.filter((s) => (s.floorId ?? fid) === fid);
     const allMarkers = markers.filter((m) => (m.floorId ?? fid) === fid);
-    const fShapes = overlay === "ALL" ? allShapes : overlay === "equipment" ? [] : allShapes.filter((s) => s.cat === overlay);
-    const fMarkers = (overlay === "ALL" || overlay === "equipment") ? allMarkers : [];
+    const isFinding = (m) => !!markerKindById(m.kind)?.finding;
+    const markerOnly = overlay === "equipment" || overlay === "findings";
+    const fShapes = overlay === "ALL" ? allShapes : markerOnly ? [] : allShapes.filter((s) => s.cat === overlay);
+    // v7.8 item 3 — findings draw on the combined image and on their own "findings" layer; the
+    // equipment layer stays equipment only.
+    const fMarkers = overlay === "ALL" ? allMarkers : overlay === "equipment" ? allMarkers.filter((m) => !isFinding(m))
+      : overlay === "findings" ? allMarkers.filter(isFinding) : [];
     // legend: exactly what THIS image shows — a single-layer image never lists another layer
-    let entries = overlay === "equipment" ? [] : scopeLegendEntries(fid, fShapes);
+    let entries = markerOnly ? [] : Q.scopeLegendEntries(fid, fShapes, { noDims: nd });
     const markerEntries = fMarkers.length
-      ? MARKER_KINDS.map((k) => {
-          const ms = fMarkers.filter((m) => m.kind === k.id);
-          if (!ms.length) return null;
-          const heat = k.hasHeatMats ? round2(ms.reduce((a, m) => a + (parseFloat(m.heatMatsM2) || 0), 0)) : 0;
-          return { icon: k.icon, label: k.label, text: `${ms.length} ×${k.hasHeatMats ? (heat > 0 ? ` · ${fmt(heat)} m² heat mats` : " · heat mats NOT SET ⚠") : ""}` };
-        }).filter(Boolean)
+      ? [...Q.markerLegendEntries(fMarkers, MARKER_KINDS, { noDims: nd }), ...Q.markerLegendEntries(fMarkers, FINDING_KINDS, { noDims: nd })]
+          .map((e) => ({ ...e, icon: markerKindById(e.kindId)?.icon }))
       : [];
     {
       const im = await loadImageEl(img.src);
       const iconEls = {};
-      for (const k of MARKER_KINDS) if (fMarkers.some((m) => m.kind === k.id)) iconEls[k.id] = await loadImageEl(k.icon);
+      for (const k of ALL_MARKER_KINDS) if (fMarkers.some((m) => m.kind === k.id)) iconEls[k.id] = await loadImageEl(k.icon);
       const W0 = img.w, H0 = img.h;
       const fs = Math.max(13, Math.round(W0 / 85));          // scale type to the plan, not the screen
       const PAD = Math.round(fs * 1.2);
@@ -848,7 +848,7 @@ export default function App() {
       g.font = `600 ${Math.round(fs * 1.15)}px system-ui, sans-serif`;
       g.fillText(jobName || "UNNAMED JOB", PAD, Math.round(fs * 0.6));
       g.font = `${fs}px system-ui, sans-serif`; g.fillStyle = "#444";
-      const overlayLabel = overlay === "ALL" ? "all layers" : overlay === "equipment" ? "Equipment" : (catById(overlay)?.label || overlay);
+      const overlayLabel = overlay === "ALL" ? "all layers" : overlay === "equipment" ? "Equipment" : overlay === "findings" ? "Assessment findings" : (catById(overlay)?.label || overlay);
       g.fillText(`Scope markup${fRec?.name?.trim() ? ` — floor ${fRec.name.trim()}` : ""} — ${overlayLabel}`, PAD, Math.round(fs * 2.0));
       // plan + shapes
       g.drawImage(im, PAD, headerH, W0, H0);
@@ -863,7 +863,8 @@ export default function App() {
           g.strokeRect(s.x, s.y, s.w, s.h);
         } else {
           g.strokeStyle = c.color; g.lineWidth = Math.max(3, fs / 4); g.lineCap = "round";
-          g.setLineDash(s.skirtingOnly ? [fs / 2, fs / 3] : []);
+          // v7.8 item 6 — a tape seal draws dotted, so it reads apart from a zip wall
+          g.setLineDash(s.skirtingOnly ? [fs / 2, fs / 3] : (s.cat === "containment" && containMethodOf(s) === "tape_seal") ? [fs / 6, fs / 3] : []);
           g.beginPath(); g.moveTo(s.x1, s.y1); g.lineTo(s.x2, s.y2); g.stroke();
           g.setLineDash([]);
           if (wallInsulationOn(s)) {   // v7.5 item 3 — same dashed inner stroke as on screen
@@ -896,13 +897,18 @@ export default function App() {
         const cx = PAD + (i % cols) * colW;
         const cy = y + Math.floor(i / cols) * rowH;
         const sw = Math.round(fs * 1.1);
-        if (e.icon && iconEls[MARKER_KINDS.find((k) => k.icon === e.icon)?.id]) {
-          g.drawImage(iconEls[MARKER_KINDS.find((k) => k.icon === e.icon).id], cx, cy, sw, sw);
+        if (e.kindId && iconEls[e.kindId]) {
+          g.drawImage(iconEls[e.kindId], cx, cy, sw, sw);
         } else {
           g.fillStyle = hexToRgba(e.color, e.kind === "line" ? 1 : FILL_OPACITY);
           g.fillRect(cx, cy + Math.round(fs * 0.2), sw, e.kind === "line" ? Math.round(fs * 0.35) : sw);
           g.strokeStyle = e.color; g.lineWidth = 1.5;
           g.strokeRect(cx, cy + Math.round(fs * 0.2), sw, e.kind === "line" ? Math.round(fs * 0.35) : sw);
+          if (e.tapeSeal) {   // v7.8 item 6 — white gaps mark the tape-seal swatch
+            const my = cy + Math.round(fs * 0.2) + Math.round(fs * 0.175);
+            g.strokeStyle = "#fff"; g.lineWidth = Math.max(2, fs / 5); g.setLineDash([fs / 8, fs / 5]);
+            g.beginPath(); g.moveTo(cx, my); g.lineTo(cx + sw, my); g.stroke(); g.setLineDash([]);
+          }
           if (e.insulation) {   // v7.5 item 3 — dashed white inner stroke, as on the plan
             const my = cy + Math.round(fs * 0.2) + Math.round(fs * 0.175);
             g.strokeStyle = "#fff"; g.lineWidth = Math.max(1, fs / 11); g.setLineDash([fs / 4, fs / 6]);
@@ -917,7 +923,7 @@ export default function App() {
       });
       // footer
       g.fillStyle = "#666"; g.font = `${Math.round(fs * 0.8)}px system-ui, sans-serif`;
-      g.fillText(`${new Date().toLocaleDateString("en-AU")} · bml-floorplan-markup ${APP_VERSION} · quantities only, not a priced document`,
+      g.fillText(`${new Date().toLocaleDateString("en-AU")} · bml-floorplan-markup ${APP_VERSION} · ${nd ? "scope only, no dimensions" : "quantities only, not a priced document"}`,
         PAD, H - footerH + Math.round(fs * 0.5));
 
       return await new Promise((res) => cv.toBlob(res, "image/png"));
@@ -941,9 +947,9 @@ export default function App() {
     const fid = activeFloor;
     if (!shapes.some((s) => (s.floorId ?? fid) === fid) && !markers.some((m) => (m.floorId ?? fid) === fid)) { alert("Nothing is marked up on this floor yet."); return; }
     try {
-      const blob = await renderScopeBlob("ALL");
+      const blob = await renderScopeBlob("ALL", { noDims });
       if (!blob) throw new Error("no blob");
-      downloadBlob(blob, `${scopeFileBase()}_ALL.png`);
+      downloadBlob(blob, `${scopeFileBase()}_ALL${noDims ? "_nodims" : ""}.png`);
     } catch { alert("Could not render the scope image."); }
   };
   // v7.0 item 2 — one image per overlay actually used on this floor, PLUS the combined.
@@ -956,14 +962,15 @@ export default function App() {
     if (!fShapes.length && !fMarkers.length) { alert("Nothing is marked up on this floor yet."); return; }
     const overlays = [
       ...LEFT_BAR_CATS.filter((c) => fShapes.some((s) => s.cat === c.id)).map((c) => ({ id: c.id, suffix: c.id })),
-      ...(fMarkers.length ? [{ id: "equipment", suffix: "equipment" }] : []),
+      ...(fMarkers.some((m) => !markerKindById(m.kind)?.finding) ? [{ id: "equipment", suffix: "equipment" }] : []),
+      ...(fMarkers.some((m) => markerKindById(m.kind)?.finding) ? [{ id: "findings", suffix: "findings" }] : []),   // v7.8 item 3
       { id: "ALL", suffix: "ALL" },
     ];
     try {
       for (const ov of overlays) {
-        const blob = await renderScopeBlob(ov.id);
+        const blob = await renderScopeBlob(ov.id, { noDims });
         if (!blob) throw new Error("no blob");
-        downloadBlob(blob, `${scopeFileBase()}_${ov.suffix}.png`);
+        downloadBlob(blob, `${scopeFileBase()}_${ov.suffix}${noDims ? "_nodims" : ""}.png`);
         await new Promise((r) => setTimeout(r, 350));
       }
     } catch { alert("Could not render one of the scope images."); }
@@ -1115,8 +1122,10 @@ export default function App() {
 
   // ---------- rooms ----------
   const [newRoom, setNewRoom] = useState("");
-  const addRoom = () => {
-    const n = newRoom.trim(); if (!n) return;
+  // v7.8 item 10(b) — Enter passes the input's own value, so the last keystroke (e.g. a closing
+  // bracket typed just before Enter) can never be lost to a render that has not landed yet.
+  const addRoom = (typed) => {
+    const n = (typeof typed === "string" ? typed : newRoom).trim(); if (!n) return;
     const r = { id: nid(), name: n, ch: "2.4", plumbIso: false, elecIso: false, floorId: activeFloor, void_type: null };
     setRooms((a) => [...a, r]); setActiveRoom(r.id); setNewRoom("");
   };
@@ -1125,10 +1134,11 @@ export default function App() {
   // v6.0 — only ROOF voids are rooms now. The name is typed (pre-filled, editable); the type is
   // no longer a choice because there is only one, so nothing is being guessed.
   const roofVoidRoomsHere = rooms.filter((r) => r.floorId === activeFloor && r.void_type === "roof_void");
-  const addVoidRoom = (presetName) => {
+  // v7.8 item 5 — the same explicit route makes a SUBFLOOR void room (void_type "subfloor").
+  const addVoidRoom = (presetName, voidType = "roof_void") => {
     const n = (presetName ?? newRoom).trim();
-    if (!n) { alert("Type a name for the roof void room first."); return; }
-    const r = { id: nid(), name: n, ch: "2.4", plumbIso: false, elecIso: false, floorId: activeFloor, void_type: "roof_void" };
+    if (!n) { alert(`Type a name for the ${voidType === "subfloor" ? "subfloor void" : "roof void"} room first.`); return; }
+    const r = { id: nid(), name: n, ch: "2.4", plumbIso: false, elecIso: false, boardIso: false, floorId: activeFloor, void_type: voidType };
     setRooms((a) => [...a, r]); setActiveRoom(r.id); if (presetName == null) setNewRoom("");
     return r;
   };
@@ -1202,9 +1212,40 @@ export default function App() {
     </>
   );
 
+  // v7.8 item 2 — "Request a change": one text box; Send downloads markup_request_YYYY-MM-DD_HHMM.md
+  // (line 1 the Generated stamp, then a heading, the text verbatim, then the context).
+  const sendRequest = () => {
+    if (!requestText.trim()) return;
+    const selShape = shapes.find((s) => s.id === selId);
+    const selMk = markers.find((m) => m.id === selMarkerId);
+    const selection = selShape ? `shape id ${selShape.id} (${catById(selShape.cat)?.label || selShape.cat})`
+      : selMk ? `marker id ${selMk.id} (${markerKindById(selMk.kind)?.label || selMk.kind})` : "";
+    const { filename, content } = buildChangeRequest({
+      text: requestText, appVersion: APP_VERSION, buildDate: BUILD_DATE, jobName,
+      floor: activeFloorRec?.name || "", room: rooms.find((r) => r.id === activeRoom)?.name || "", selection,
+    });
+    downloadFile(filename, content, "text/markdown");
+    setRequestOpen(false); setRequestText("");
+  };
+
   const modals = (
     <>
       <style>{GLOBAL_CSS}</style>
+      {requestOpen && (
+        <div style={st.overlay} onClick={() => setRequestOpen(false)}>
+          <div style={{ ...st.modal, maxWidth: 520 }} onClick={(e) => e.stopPropagation()} data-testid="request-dialog">
+            <div style={{ ...st.h, fontSize: 13 }}>Request a change to the markup app</div>
+            <textarea autoFocus value={requestText} onChange={(e) => setRequestText(e.target.value)} style={{ ...st.ta, height: 140, fontSize: 13, fontFamily: "inherit" }}
+              placeholder="What should change or be fixed?" data-testid="request-text" />
+            <div style={st.row}>
+              <button style={{ ...btn(false), flex: 1, background: "#2f6df6", borderColor: "#2f6df6", color: "#fff" }}
+                onClick={sendRequest} disabled={!requestText.trim()} data-testid="request-send">Send</button>
+              <button style={btn(false)} onClick={() => setRequestOpen(false)}>Cancel</button>
+            </div>
+            <div style={{ ...st.meta, fontSize: 10.5 }}>Saves a request file to Downloads; the next refinement run moves it into the inbox.</div>
+          </div>
+        </div>
+      )}
       {instructionsOpen && (
         <div style={st.overlay}>
           <div style={{ ...st.modal, maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
@@ -1334,6 +1375,9 @@ export default function App() {
           <span style={{ ...st.brand, cursor: "pointer" }} onClick={() => { fresh("persistMeta")(); listJobs().then(setIndex); setView("home"); }}>← JOBS</span>
           <span style={{ ...st.meta, color: saveState === "error" ? "#c62828" : "#5b6270" }}>{saveLabel}</span>
         </div>
+        {/* v7.8 item 2 (Jordan 27 Nov 2026) — a request for an app change, saved as a file for the refinement inbox */}
+        <button style={{ ...btn(false), padding: "4px 8px", fontSize: 11.5 }} data-testid="request-change"
+          onClick={() => { setRequestText(""); setRequestOpen(true); }}>Request a change</button>
         {!storageOk && <div style={st.warn}>No persistence in this browser — export project JSON before closing.</div>}
 
         <input style={st.input} placeholder="Job — e.g. BMLJ00652 — 12 Sample St" value={jobName} onChange={(e) => setJobName(e.target.value)} />
@@ -1428,14 +1472,16 @@ export default function App() {
             <>
               <div style={st.row}>
                 <input style={{ ...st.input, flex: 1 }} placeholder="Add room…" value={newRoom}
-                  onChange={(e) => setNewRoom(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addRoom()} />
-                <button style={btn(false)} onClick={addRoom}>Add</button>
+                  onChange={(e) => setNewRoom(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addRoom(e.currentTarget.value)} />
+                <button style={btn(false)} onClick={() => addRoom()}>Add</button>
               </div>
               {/* v6.0 — only ROOF voids are rooms. A ceiling void between storeys is scoped with
                   the strip-ceiling shape and its insulation option, not as a room. */}
               <div style={st.row}>
                 <button style={{ ...btn(false), flex: 1 }} onClick={() => addVoidRoom()}
                   title="Creates a roof void room on this floor using the name typed above">+ Add roof void room</button>
+                <button style={{ ...btn(false), flex: 1 }} onClick={() => addVoidRoom(undefined, "subfloor")} data-testid="add-subfloor"
+                  title="Creates a subfloor void (crawlspace) room on this floor using the name typed above">+ Add subfloor void room</button>
               </div>
               <div style={{ ...st.meta, fontSize: 10.5 }}>
                 Roof void = between the top floor and the roof. A ceiling void between storeys is NOT a roof void —
@@ -1458,7 +1504,7 @@ export default function App() {
                       {r.void_type && (
                         <span title={`Exported as void_type "${r.void_type}" — the engine keys off this, not the name`}
                           style={{ fontSize: 9.5, padding: "1px 4px", borderRadius: 3, background: "#795548", color: "#fff", whiteSpace: "nowrap" }}>
-                          {r.void_type === "roof_void" ? "ROOF VOID" : "CEILING VOID"}
+                          {voidBadge(r.void_type)}
                         </span>
                       )}
                       {mk > 0 && <span title={`${mk} equipment marker${mk === 1 ? "" : "s"} in this room`} style={{ ...st.meta, fontSize: 10.5, whiteSpace: "nowrap" }}>{mk} ⚙</span>}
@@ -1472,11 +1518,22 @@ export default function App() {
                         <NumField style={st.chInput} value={r.ch ?? ""} onCommit={(v) => upd({ ch: v })} />m
                       </label>
                       <label style={tiny} title="Plumbing isolation"><input type="checkbox" checked={!!r.plumbIso} onChange={(e) => upd({ plumbIso: e.target.checked })} />PL</label>
-                      <label style={tiny} title="Electrical isolation"><input type="checkbox" checked={!!r.elecIso} onChange={(e) => upd({ elecIso: e.target.checked })} />EL</label>
+                      {/* v7.8 item 10(a) — a void room takes circuit board isolation, not per-fitting iso
+                          (BMLJ00830/00831). EL / EF still show on a void room saved with EL ticked, so it can be unticked. */}
+                      {(!r.void_type || r.elecIso) && (
+                        <label style={tiny} title="Electrical isolation"><input type="checkbox" checked={!!r.elecIso} onChange={(e) => upd({ elecIso: e.target.checked })} />EL</label>
+                      )}
+                      {r.void_type && (
+                        <label style={tiny} title="Circuit board isolation for works in this void (priced once, not per fitting)">
+                          <input type="checkbox" data-testid="board-iso" checked={!!r.boardIso} onChange={(e) => upd({ boardIso: e.target.checked })} />Board iso
+                        </label>
+                      )}
                       {/* v7.0 item 9 — EF = electrical fittings on linings being stripped; PF = plumbing fixtures */}
-                      <label style={tiny} title="Electrical fittings on linings being stripped (count)">EF
-                        <NumField style={{ ...st.chInput, width: 30 }} value={r.elecFittings ?? ""} inputMode="numeric" onCommit={(v) => upd({ elecFittings: v })} />
-                      </label>
+                      {(!r.void_type || r.elecIso) && (
+                        <label style={tiny} title="Electrical fittings on linings being stripped (count)">EF
+                          <NumField style={{ ...st.chInput, width: 30 }} value={r.elecFittings ?? ""} inputMode="numeric" onCommit={(v) => upd({ elecFittings: v })} />
+                        </label>
+                      )}
                       <label style={tiny} title="Plumbing fixtures (count — plumbing prices base + per fixture)">PF
                         <NumField style={{ ...st.chInput, width: 30 }} value={r.plumbFixtures ?? ""} inputMode="numeric" onCommit={(v) => upd({ plumbFixtures: v })} />
                       </label>
@@ -1542,6 +1599,17 @@ export default function App() {
                   <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5 }}>
                     <input type="checkbox" checked={wallInsulation && !wallSkirtingOnly} disabled={wallSkirtingOnly} onChange={(e) => setWallInsulation(e.target.checked)} /> Remove insulation from wall cavity
                   </label>
+                </div>
+              )}
+              {/* v7.8 item 6 — containment method for NEW barrier lines (zip wall default) */}
+              {activeCat === "containment" && (
+                <div style={st.selBox}>
+                  <div style={st.row}>
+                    <span style={st.meta}>New barrier method:</span>
+                    <select style={{ ...st.selectEl, flex: 1 }} value={containMethod} onChange={(e) => setContainMethod(e.target.value)} data-testid="contain-method-new">
+                      {CONTAIN_METHODS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                    </select>
+                  </div>
                 </div>
               )}
               {/* v6.0 — which roof void room new roof-void shapes bind to. Only needed when the
@@ -1623,13 +1691,13 @@ export default function App() {
                 ))}
               </div>
               <div style={st.row}>
-                <button style={btn(tool === "select")} onClick={() => setTool("select")}>Select / edit</button>
-                <button style={btn(tool === "pan")} onClick={() => setTool("pan")}>Pan</button>
+                <button style={btn(tool === "select")} onClick={() => setTool("select")} title="S">Select / edit</button>
+                <button style={btn(tool === "pan")} onClick={() => setTool("pan")} title="P">Pan</button>
                 <button style={btn(false)} onClick={showAll}>Show all</button>
               </div>
               {/* v7.0 item 6 — the long instruction text moved to the Instructions section +
                   first-open modal; only the always-useful keyboard line stays here. */}
-              <div style={st.meta}>Shift = straight lines · Del = delete selected · Ctrl+Z = undo · scroll = zoom · space-drag = pan</div>
+              <div style={st.meta}>S select · P pan · Shift = straight lines · Del = delete selected · Ctrl+Z = undo · scroll = zoom · space-drag = pan</div>
               {sel && (
                 <div style={st.selBox}>
                   <div style={st.meta}>Selected: {catById(sel.cat).label} — {shapeLabel(sel)}</div>
@@ -1728,6 +1796,15 @@ export default function App() {
                       ONE consolidated zone instead of a per-room reconstruction downstream */}
                   {sel.cat === "containment" && (
                     <div style={st.row}>
+                      <span style={st.meta}>Method:</span>
+                      <select style={{ ...st.selectEl, flex: 1 }} value={containMethodOf(sel)} data-testid="contain-method-sel"
+                        onChange={(e) => { pushUndo(); const v = e.target.value; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, containMethod: v } : s)); }}>
+                        {CONTAIN_METHODS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  {sel.cat === "containment" && (
+                    <div style={st.row}>
                       <span style={st.meta}>Zone (optional):</span>
                       <input style={{ ...st.input, flex: 1 }} placeholder="e.g. Zone A — kitchen + hall" value={sel.zone ?? ""}
                         onChange={(e) => { pushUndo(); const v = e.target.value; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, zone: v } : s)); }} />
@@ -1777,6 +1854,27 @@ export default function App() {
                   </div>
                 );
               })()}
+            </>
+          )}
+        </div>
+
+        {/* v7.8 item 3 (Jordan 9 Oct 2026) — assessment findings: where a finding sits on the plan.
+            Never equipment, never counted, never priced; exported as findings[]. */}
+        <div style={st.section}>
+          {sectionHead("findings", "Assessment findings")}
+          {!collapsed.findings && (
+            <>
+              <div style={st.meta}>Click the plan to place — tagged to the active room. Never counted or priced.</div>
+              <div style={st.chips} data-testid="findings-chips">
+                {FINDING_KINDS.map((k) => (
+                  <button key={k.id} style={chip({ color: "#5b6270" }, tool === "marker" && activeMarkerKind === k.id)}
+                    onClick={() => { setActiveMarkerKind(k.id); setTool("marker"); }} disabled={!img}
+                    title={k.label}>
+                    <img src={k.icon} alt="" style={{ width: 16, height: 16 }} />
+                    <span>{k.label}</span>
+                  </button>
+                ))}
+              </div>
             </>
           )}
         </div>
@@ -1886,16 +1984,16 @@ export default function App() {
                       {r.name}{r.isUnassigned && r.any ? " ⚠" : ""}
                       {r.voidType && (
                         <span style={{ marginLeft: 4, fontSize: 9.5, padding: "1px 4px", borderRadius: 3, background: "#795548", color: "#fff" }}>
-                          {r.voidType === "roof_void" ? "ROOF VOID" : "CEILING VOID"}
+                          {voidBadge(r.voidType)}
                         </span>
                       )}
                       {r.chSet
                         ? <span style={st.meta}> CH {r.ch} m</span>
                         : <span style={{ ...st.meta, color: "#b7791f" }}> CH not set — using 2.4 ⚠</span>}
                     </div>
-                    {(r.plumbIso || r.elecIso) && (
+                    {(r.plumbIso || r.elecIso || r.boardIso) && (
                       <div style={{ ...st.meta, fontSize: 11 }}>
-                        {[r.plumbIso && "Plumbing iso", r.elecIso && "Electrical iso"].filter(Boolean).join(" · ")}
+                        {[r.plumbIso && "Plumbing iso", r.elecIso && "Electrical iso", r.boardIso && "Circuit board iso"].filter(Boolean).join(" · ")}
                       </div>
                     )}
                     {CATS.map((c) => categoryLines(c, r).map((line, i) => (
@@ -1955,6 +2053,7 @@ export default function App() {
                   )}
                   {equipTotals.totals.split_ac_decon_insitu_count > 0 && qline("Split AC decon in-situ (markers)", equipTotals.totals.split_ac_decon_insitu_count)}
                   {equipTotals.totals.split_ac_decommission_count > 0 && qline("Split AC decommission (markers)", equipTotals.totals.split_ac_decommission_count)}
+                  {equipTotals.totals.window_ac_count > 0 && qline("Window-type AC, contained in situ (no line)", equipTotals.totals.window_ac_count)}
                   {equipTotals.unassigned > 0 && (
                     <div style={{ ...st.qLine, color: "#c62828" }}>
                       <span style={{ ...st.swatch, background: "#c62828" }} />
@@ -1990,6 +2089,10 @@ export default function App() {
             title={!floors.some((f) => f.scale) ? "Calibrate at least one floor first" : !shapes.length ? "Nothing marked up yet" : "Download the quantities JSON"}>
             Download quantities JSON
           </button>
+          {/* v7.8 item 4 (Jordan 18 Nov 2026) — Tier 1 client images carry no dimensions. Default off. */}
+          <label style={{ ...st.meta, display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }} title="Scope images without any dimension, length or area labels (Tier 1 client documents)">
+            <input type="checkbox" checked={noDims} onChange={(e) => setNoDims(e.target.checked)} data-testid="no-dims" /> No dimensions (Tier 1)
+          </label>
           {/* v6.0 — one image per floor; exports the floor currently on screen */}
           <button style={btn(false)} onClick={fresh("exportScopeImage")}
             disabled={!img || !shapes.some((s) => (s.floorId ?? activeFloor) === activeFloor)}
@@ -2041,7 +2144,7 @@ export default function App() {
                     ) : (
                       <line x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2}
                         stroke={c.color} strokeWidth={(isSel ? 5 : 3.5) / zoom} strokeLinecap="round"
-                        strokeDasharray={s.skirtingOnly ? `${6 / zoom} ${4 / zoom}` : undefined} />
+                        strokeDasharray={s.skirtingOnly ? `${6 / zoom} ${4 / zoom}` : (s.cat === "containment" && containMethodOf(s) === "tape_seal") ? `${2 / zoom} ${4 / zoom}` : undefined} />
                     )}
                     {/* v7.5 item 3 — wall strip + cavity insulation: dashed white inner stroke */}
                     {s.type === "line" && wallInsulationOn(s) && (
