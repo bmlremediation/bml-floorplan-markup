@@ -40,7 +40,13 @@ export const INSULATION_CATS = new Set(["roof_void_decon", "ceiling_strip"]);
 // The engine keys off void_type and NEVER off the room name; names are free text.
 export const VOID_TYPES = [
   { value: "roof_void", label: "Roof void", hint: "between the top floor and the roof" },
+  // v7.8 item 5 (Jordan 18 Nov 2026) — a subfloor void / crawlspace is a room like the roof void.
+  // Exported as void_type "subfloor"; quantify keys its subfloor air-mover CONFIRM off this, the
+  // room name only as a legacy fallback. Never inferred from a name here either.
+  { value: "subfloor", label: "Subfloor void", hint: "the crawlspace under a suspended floor" },
 ];
+// The badge shown beside a void room (left bar, quantities panel). ceiling_void is legacy-only.
+export const voidBadge = (vt) => ({ roof_void: "ROOF VOID", subfloor: "SUBFLOOR", ceiling_void: "CEILING VOID" }[vt] || String(vt || "").toUpperCase());
 // Retained ONLY so pre-v6.0 saved jobs can still be read and flagged. Never offered as a choice
 // and never written to a new room — existing data is flagged for Jordan, never silently rebound.
 export const RETIRED_VOID_TYPES = new Set(["ceiling_void"]);
@@ -117,8 +123,44 @@ export const MARKER_KINDS = [
   { id: "afd",                   label: "AFD (air filtration device)",       exportKey: "afd_count",                   legacyAlias: "afd_units" },
   { id: "dehumidifier",          label: "Dehumidifier",                      exportKey: "dehumidifier_count",          legacyAlias: "dehum_units" },
   { id: "drymatic_boost",        label: "Drymatic boost",                    exportKey: "drymatic_boost_count",        legacyAlias: "drymatic_units", hasHeatMats: true },
+  // v7.8 item 7 (Jordan 6 Nov 2026, BMLJ00559) — a disused window-type unit is contained in situ under
+  // the room's containment: no cost, no quote line. Exported as a COUNT only (window_ac_count, per room
+  // and property total, beside the split AC counts); quantify emits no price line for it.
+  { id: "window_ac",             label: "Window-type AC (contained in situ)", exportKey: "window_ac_count" },
 ];
 export const markerKindById = (id) => MARKER_KINDS.find((k) => k.id === id);
+
+// ---------- v7.8 item 3 — assessment findings (Jordan 9 Oct 2026) ----------
+// Point markers like equipment, placed from their own left-bar section. They record WHERE an
+// assessment finding sits; they are NEVER equipment, never counted in equipment totals and never
+// priced. Exported as the top-level `findings` array [{kind, room, floor, x, y}] (x, y = plan px on
+// that floor). markup_export_check.py X6 compares them with the report (WARN only).
+export const FINDING_KINDS = [
+  { id: "finding_moisture",        label: "Elevated material moisture" },
+  { id: "finding_fungal_room_air", label: "Elevated fungal sample: room air" },
+  { id: "finding_fungal_cavity",   label: "Elevated fungal sample: cavity" },
+  { id: "finding_fungal_surface",  label: "Elevated fungal sample: surface" },
+  { id: "finding_thermal",         label: "Thermal anomaly" },
+];
+export const findingKindById = (id) => FINDING_KINDS.find((k) => k.id === id);
+
+// ---------- v7.8 item 6 — containment method (price list containment_tape_seal_each, CONT7) ----------
+// A barrier is a zip wall (default; standard / large-format by length) or an airtight TAPE SEAL: a door
+// taped shut that is not a thoroughfare, so no zip wall goes up. Stored on the shape as containMethod;
+// absent = zip wall, so every existing job reads exactly as before.
+export const CONTAIN_METHODS = [
+  { value: "zip_wall",  label: "Zip wall" },
+  { value: "tape_seal", label: "Tape seal (door, not a thoroughfare)" },
+];
+export const containMethodOf = (s) => (s?.containMethod === "tape_seal" ? "tape_seal" : "zip_wall");
+
+// ---------- v7.8 item 10(b) — a room name with an unclosed bracket ----------
+// BMLJ00831 exported "Living Room (N": the name was STORED cut (the PROJECT file held the same text),
+// so no export code truncates names; the app now says so live instead of letting it reach the quote.
+export const nameHasUnclosedBracket = (n) => {
+  const s = String(n || "");
+  return (s.match(/\(/g) || []).length > (s.match(/\)/g) || []).length;
+};
 
 // ---------- v5.0 multi-floor data model (phase 1) ----------
 // FLAT ARRAYS WITH A FLOOR TAG, never nested floors. rooms[] and shapes[] stay single flat
@@ -222,7 +264,7 @@ export const keepDrawnShape = (s, zoom) => {
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v7.7";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v7.8";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -360,7 +402,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   const shapeLabel = (s) => {
     const sc = scaleOf(s);
     if (!sc) return "no scale";
-    if (s.cat === "containment") return `${fmt(lenOf(s))} m`;   // v7.5 item 5 — eyeball the > 1.5 m cut
+    if (s.cat === "containment") return `${fmt(lenOf(s))} m${containMethodOf(s) === "tape_seal" ? " tape seal" : ""}`;   // v7.5 item 5 — eyeball the > 1.5 m cut; v7.8 method
     if (s.cat === "wall_strip" && s.skirtingOnly) return `${fmt(lenOf(s))} m skirting`;
     const q = qtyOf(s);
     if (s.cat === "cabinetry") {
@@ -405,6 +447,9 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // the value used for the maths, so that validation works as intended.
         chSet: room ? (parseFloat(room.ch) > 0) : true,
         plumbIso: room ? !!room.plumbIso : false, elecIso: room ? !!room.elecIso : false,
+        // v7.8 item 10(a) — a VOID room offers "circuit board isolation" instead of per-fitting iso
+        // (BMLJ00830/00831). Only a void room can carry it; an ordinary room always exports false.
+        boardIso: room ? (!!room.void_type && !!room.boardIso) : false,
         // v7.0 item 9 — per-room counts entered on the room row (raw strings, decimal-entry fix idiom)
         elecFittings: room ? (parseFloat(room.elecFittings) || 0) : 0,
         plumbFixtures: room ? (parseFloat(room.plumbFixtures) || 0) : 0,
@@ -429,6 +474,14 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         const ranked = [...areaByCov.entries()].sort((a, b) => b[1] - a[1]);
         row.floorCovDetail = ranked[0]?.[0] || null;
         row.floorCovClass = row.floorCovDetail ? (floorCovById(row.floorCovDetail)?.cls ?? null) : null;
+        // v7.8 item 9 (Jordan 23 Nov 2026, BMLJ00856) — the option's full label rides beside the value,
+        // so "carpet_direct_stuck" is read as "Carpet/lino — direct stuck", never as carpet only.
+        row.floorCovLabel = row.floorCovDetail ? (floorCovById(row.floorCovDetail)?.label ?? null) : null;
+        row.floorStripShapes = fsShapes.map((s) => ({
+          w: round2(s.w * (scaleOf(s) || 0)), l: round2(s.h * (scaleOf(s) || 0)), m2: round2(qtyOf(s) || 0),
+          floor_covering_detail: s.floorCov || null,
+          floor_covering_label: s.floorCov ? (floorCovById(s.floorCov)?.label ?? null) : null,
+        }));
         row.floorCovMixed = ranked.length > 1;
         row.floorCovUnset = unset && fsShapes.length > 0;
         row.hasFloorStrip = fsShapes.length > 0;
@@ -445,7 +498,9 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
             length_m: scaleOf(s) ? round2(lenOf(s)) : null,
             id: s.id,
             floor: floors.find((f) => f.id === (s.floorId ?? activeFloor))?.name || "",
+            method: containMethodOf(s),   // v7.8 item 6 — "zip_wall" | "tape_seal"
           }));
+          row.tapeSeals = cs.filter((s) => containMethodOf(s) === "tape_seal").length;
           continue;
         }
         if (c.id === "wall_strip") {
@@ -750,6 +805,63 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     };
   };
 
+  // ---------- v7.8 item 3: assessment findings ----------
+  // Never counted as equipment (computeEquipment ignores these kinds) and never priced.
+  const computeFindings = () => markers.filter((m) => findingKindById(m.kind)).map((m) => {
+    const rm = rooms.find((r) => r.id === m.room);
+    return {
+      kind: m.kind,
+      room: rm ? (rm.name || "") : null,
+      floor: floors.find((f) => f.id === (m.floorId ?? activeFloor))?.name || "",
+      x: round2(m.x), y: round2(m.y),
+    };
+  });
+
+  // ---------- scope-image legend (v6.0 item 1; moved here from App.jsx in v7.8 so it is testable) ----------
+  // Legend quantities must match what the QUOTE says: Condition 2 is the NET, cabinetry is FACE,
+  // containment is a count. v7.8 item 4 (Jordan 18 Nov 2026, "No-dims export in app v7.8"): with
+  // noDims the legend carries NO dimension, length or area — Tier 1 client documents carry none.
+  // Counts (containment set-ups, markers) are not dimensions and stay.
+  const scopeLegendEntries = (fid, fShapes, { noDims = false } = {}) => {
+    const rowsF = roomRows().filter((r) => r.floorId === fid);
+    const out = [];
+    for (const c of LEFT_BAR_CATS) {   // v7.5 item 2 — legend follows the left-bar order
+      const cs = fShapes.filter((s) => s.cat === c.id);
+      if (!cs.length) continue;
+      const sum = (arr, fn) => arr.reduce((a, s) => a + (fn(s) || 0), 0);
+      let text;
+      if (c.id === "containment") {
+        const tape = cs.filter((s) => containMethodOf(s) === "tape_seal");
+        const zip = cs.length - tape.length;
+        if (zip) out.push({ color: c.color, kind: "line", label: c.label, text: `${zip} ×` });
+        if (tape.length) out.push({ color: c.color, kind: "line", tapeSeal: true, label: "Containment — tape seal (door)", text: `${tape.length} ×` });
+        continue;
+      }
+      if (noDims) text = "";
+      else if (c.id === "condition2") text = `${fmt(round2(rowsF.reduce((a, r) => a + (r.counts.condition2 || 0), 0)))} m² net`;
+      // Cabinetry with no height set computes 0. Printing a confident "0.00 m²" onto a figure
+      // that goes out with a quote is how a scope silently loses a line — say so instead.
+      else if (c.id === "cabinetry") text = cs.some((s) => !cabHOf(s))
+        ? "height not set ⚠" : `${fmt(round2(sum(cs, qtyOf)))} m² face`;
+      else if (c.id === "wall_strip") text = `${fmt(round2(sum(cs, qtyOf)))} m² · ${fmt(round2(sum(cs.filter((s) => !s.skirtingOnly), lenOf)))} Lm`;
+      else text = `${fmt(round2(sum(cs, qtyOf)))} m²`;
+      out.push({ color: c.color, kind: c.kind, label: c.label, text });
+      // v7.5 item 3 — the insulation-flagged wall strip gets its own swatch variant + line
+      const ins = c.id === "wall_strip" ? cs.filter(wallInsulationOn) : [];
+      if (ins.length) out.push({ color: c.color, kind: "line", insulation: true, label: "Wall strip + cavity insulation removal", text: noDims ? "" : `${fmt(round2(sum(ins, qtyOf)))} m²` });
+    }
+    return out;
+  };
+  // Marker legend lines (equipment and findings) for one image: counts only; heat mats m² is an area
+  // and is left out of a no-dimensions image.
+  const markerLegendEntries = (fMarkers, kinds, { noDims = false } = {}) => kinds.map((k) => {
+    const ms = fMarkers.filter((m) => m.kind === k.id);
+    if (!ms.length) return null;
+    const heat = k.hasHeatMats ? round2(ms.reduce((a, m) => a + (parseFloat(m.heatMatsM2) || 0), 0)) : 0;
+    const heatTxt = k.hasHeatMats && !noDims ? (heat > 0 ? ` · ${fmt(heat)} m² heat mats` : " · heat mats NOT SET ⚠") : "";
+    return { kindId: k.id, label: k.label, text: `${ms.length} ×${heatTxt}` };
+  }).filter(Boolean);
+
   // ---------- export (real downloads — self-hosted, no sandbox; copy/paste modal kept for Cowork paste-in) ----------
   const round2 = (v) => Math.round(v * 100) / 100;
   const buildExport = ({ reexportedFromProject = false, projectSavedAt = null } = {}) => {
@@ -758,6 +870,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     const ins = computeInsulationRemoval();
     const eq = computeEquipment();
     const cz = computeContainmentZones();
+    const findings = computeFindings();
     const legacyEquip = {};
     for (const k of LEGACY_EQUIP_KEYS) {
       const v = parseFloat(property[`legacy_${k}`]);
@@ -792,6 +905,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       multifloor_model: "v5.0 — a job has FLOORS. floors[] carries each floor's own calibration; every room carries `floor` (the floor's TYPED label, never invented by the app — it may be \"\" if unlabelled) and `void_type`. PROPERTY SCOPE IS ENTERED ONCE PER JOB and is therefore already a combined total across every floor, including floor_protection_m2 — there is nothing to merge or de-duplicate, and a consumer must NOT attempt to. VOID ROOMS: void_type is `ceiling_void` (between an upper and a lower floor) or `roof_void` (between the top floor and the roof), and is ALWAYS an explicit human selection. Key off void_type ONLY — NEVER off the room name, which is free text: a room named \"understair void\" with void_type null is an ORDINARY room and is flagged, not reinterpreted. A void room carries decon_m2 + insulation_batts_m2 + insulation_blown_m2 + void_decon{} and is otherwise an ordinary room (own ceiling height, containment, strip). property.roof_void is GONE unless a legacy job still has roof-void shapes outside a void room, in which case it is present AND a hard ERROR flag is raised — never silently dropped.",
       condition2_model: "v5.0 — condition2_net_m2 is the PRICED figure and it is ALREADY NETTED. SURFACE: all Condition 2 shapes in a room are UNIONED (with near-coincident edges snapped within ~25 mm first, because shapes drawn by hand to abut are never numerically coincident — measured 12.9 mm and 19.3 mm on real markup — and an un-snapped union keeps the internal wall it exists to remove), then surface = 2 x union_area + union_perimeter x ceiling_height. Floor and ceiling are AREAS (2 x union area); walls are PERIMETER x height. The earlier footprint x (2 + H) form is DEAD: it multiplied the floor AREA by the height to get the wall term, which is only correct in a 4 x 4 m room — it under-read small rooms (1x1: -62%) and over-read large ones (10x10: +49%). NET: surface minus (wall_strip + ceiling_strip + floor_strip), because a stripped surface is already paid for twice (strip rate + cavity remediation) and must not be charged a third time as a Condition 2 clean. A per-shape height override (c2H) puts a shape in its own height group for double-height stairwells and raked ceilings. condition2_m2 is an ALIAS OF THE NET so no consumer can accidentally read the gross; the gross is condition2_surface_m2 (audit only). 'Full strip' no longer exists — floor_strip and ceiling_strip are separate overlays.",
       // v7.5 — ADDITIVE ONLY. markup_convention above is deliberately unchanged (still MAJOR 7).
+      v7_8_model: "v7.8 (Jordan rulings 9 Oct to 27 Nov 2026) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (3) findings: top-level [{kind, room, floor, x, y}] for the assessment-findings markers (finding_moisture, finding_fungal_room_air, finding_fungal_cavity, finding_fungal_surface, finding_thermal); x, y in plan px of that floor. NEVER equipment, never counted in any *_count, never priced. (5) void_type may be \"subfloor\" (Subfloor void room, badge SUBFLOOR). (6) rooms[].containment_barriers[].method \"zip_wall\" | \"tape_seal\" (tape seal = a door taped shut airtight, not a thoroughfare; price list containment_tape_seal_each, CONT7); absent on older exports = zip wall. (7) window_ac_count per room (where markers exist) and on property, beside the split AC counts: a disused window unit is contained in situ, no line. (9) rooms[].floor_covering_label beside floor_covering_detail, and rooms[].floor_strip.shapes[] {w, l, m2, floor_covering_detail, floor_covering_label}; the priced value floor_covering_type is unchanged. (10a) rooms[].circuit_board_isolation (bool; only a void room can be true) = electrical_isolation_each.roof_void_circuit_board_isolation; void rooms no longer offer the per-fitting tick. New flags: ISO_COUNT_MISSING (ERROR), VOID_ROOM_FITTING_ISO (FLAG), FINDING_NO_ROOM (FLAG), ROOM_NAME_UNCLOSED_BRACKET (FLAG).",
       v7_7_model: "v7.7 (Jordan 13 Nov 2026) — ADDITIVE: property.asbestos_tests (number) = how many asbestos identification tests when asbestos_testing is true, else 0. quantify_quote.py already reads it (asbestos_tests x asbestos_test_each; 0 = a quantity-0 line, count confirmed on site). Asbestos testing ticked with no count raises ASBESTOS_TEST_COUNT_NOT_SET (FLAG). markup_convention unchanged.",
       v7_6_model: "v7.6 (Jordan 13 Nov 2026) — property.contents_inventory RE-TYPED from boolean to \"included\" | \"optional\" | false. \"included\" = the inventory is priced in the base; \"optional\" = an #OPTIONAL# quote line; false = not selected (engine spec 19 default: optional). A job saved before v7.6 with true exports \"included\". Engine readiness: quantify_quote.py inventory_mode() (engine v7.59) reads true, \"included\" and \"optional\". markup_convention unchanged.",
       v7_5_model: "v7.5 (CO-2026-09-22-MARKUP) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (1) numeric boxes commit as typed — behavioural, no schema change. (2) Condition 2 first in the left bar — presentation only. (3) WALL-CAVITY INSULATION: rooms[].wall_strip.lines[].insulation_removal (bool; always false on a skirting-only line), rooms[].wall_insulation_removal_m2 = sum of the flagged lines' m² (length × that line's removal height), property.wall_insulation_removal_m2 = sum over rooms. It is NEVER part of property.insulation_removal (roof-void / strip-ceiling horizontal planes, netted, batts vs blown split). (4) rooms[].contingent = {shapes:[{w,l,m2}], m2, working}; contingent_m2 unchanged; thin contingent shapes now persist. (5) rooms[].containment_barriers = [{length_m, id, floor}] with len == containment_count ALWAYS; length_m null (+ flag CONTAINMENT_LENGTH_MISSING) only where the barrier's floor is uncalibrated. (6) FULL-STRIP SIGNATURE — C2 drawn, net <= 0, wall_strip_m2 > 0 AND ceiling_strip_m2 > 0 (floor not required): condition2_net_m2 / condition2_m2 / condition2.net_m2 CLAMPED TO 0, rooms[].full_strip and condition2.full_strip true, flag C2_FULL_STRIP_SIGNATURE (FLAG); surface and deductions keep the true gross. Without the signature, net <= 0 still exports the real negative number with C2_NET_NOT_POSITIVE (ERROR), unchanged. (7) property.ch true|false|null and property.rate_variant 'ch'|'non_ch'|null — an explicit Yes/No in the job header, never inferred from a name; unset raises CH_FLAG_NOT_SET (FLAG). job stays a string; ac_variant is not written. (8) reexported_from_project (bool) and project_saved_at (the PROJECT file's savedAt, or null): true when this file was recomputed from a PROJECT file via 'Open PROJECT.json → Export quantities'. Flag severities use the app's existing vocabulary: ERROR = do not price; FLAG = non-blocking, a human confirms.",
@@ -842,6 +956,9 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // enum quantify already consumes). null when no floor-strip in the room or none chosen.
         floor_covering_detail: r.floorCovDetail,
         floor_covering_type: r.floorCovClass,
+        // v7.8 item 9 — the option's full label (additive; the engine still prices floor_covering_type)
+        floor_covering_label: r.floorCovLabel,
+        floor_strip: r.hasFloorStrip ? { shapes: r.floorStripShapes } : null,
         // v7.0 item 9 — entered on the room row; quantify v7.06/v7.03 reads these and confirms
         // loudly when absent, so 0 is a REAL zero, not a default.
         electrical_fitting_count: r.elecFittings,
@@ -854,6 +971,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           dehumidifier_count: rEq.dehumidifier_count,
           drymatic_boost_count: rEq.drymatic_boost_count,
           heat_mats_m2: rEq.heat_mats_m2,
+          window_ac_count: rEq.window_ac_count,   // v7.8 item 7 — contained in situ, never priced
         } : {}),
         // v4.2 - internal productivity signals (QUANTITIES ONLY, never priced here)
         productivity: {
@@ -864,7 +982,12 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           _note: "Set-up = one per room entered. wall_runs = separate drawn strip runs; a 90-degree change of angle is a new run. Short average run length and many set-ups = slower per m2; long continuous runs = faster per m2. For Jordan's internal judgement on the rate/hours only - NOT a client-facing figure and NOT priced by this app.",
         },
         plumbing_iso: r.plumbIso, electrical_iso: r.elecIso,
+        // v7.8 item 10(a) — void rooms: one circuit board isolation (quantify prices
+        // electrical_isolation_each.roof_void_circuit_board_isolation), not per-fitting iso.
+        circuit_board_isolation: r.boardIso,
       };}),
+      // v7.8 item 3 — assessment findings (never equipment, never priced)
+      findings,
       // Property scope is entered ONCE per job and is therefore already a combined total across
       // every floor — there is nothing for a downstream consumer to merge or de-duplicate.
       property: {
@@ -877,6 +1000,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // per-room names, PLUS legacy aliases so pre-v7 consumers keep reading a single number.
         split_ac_decon_insitu_count: eq.totals.split_ac_decon_insitu_count,
         split_ac_decommission_count: eq.totals.split_ac_decommission_count,
+        window_ac_count: eq.totals.window_ac_count,   // v7.8 item 7 — contained in situ, no line
         afd_count: eq.totals.afd_count,
         dehumidifier_count: eq.totals.dehumidifier_count,
         drymatic_boost_count: eq.totals.drymatic_boost_count,
@@ -959,6 +1083,30 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // never silently converted; Jordan places markers / enters m² and they disappear.
         ...(Object.keys(legacyEquip).length
           ? [mkFlag("EQUIPMENT_LEGACY_COUNTS", "ERROR", `ERROR — this job carries pre-v7.0 equipment unit counts (${Object.entries(legacyEquip).map(([k, v]) => `${k}=${v}`).join(", ")}) which CANNOT be auto-converted (counts have no positions; drying-mat units are not m²). They are exported under property.equipment_legacy. Place the equivalent markers / enter drying mats m², then clear the old values via a fresh save — do not price both.`)] : []),
+        // v7.8 item 10(c) — an isolation tick with no count. quantify_quote.py hard-errors on it (the
+        // v7.09 ENGINE-COUNT sentinel); catching it here puts it on screen before export.
+        ...exportRows.filter((r) => !r.isUnassigned).flatMap((r) => [
+          ...(r.elecIso && !(r.elecFittings > 0)
+            ? [mkFlag("ISO_COUNT_MISSING", "ERROR", `ERROR — ${r.name}: electrical isolation is ticked but the fittings count (EF) is ${r.elecFittings || 0}. Enter the number of fittings on linings being stripped, or untick EL — the engine will not price a tick without a count.`,
+                { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })] : []),
+          ...(r.plumbIso && !(r.plumbFixtures > 0)
+            ? [mkFlag("ISO_COUNT_MISSING", "ERROR", `ERROR — ${r.name}: plumbing isolation is ticked but the fixtures count (PF) is ${r.plumbFixtures || 0}. Enter the number of fixtures, or untick PL — the engine will not price a tick without a count.`,
+                { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })] : []),
+        ]),
+        // v7.8 item 10(a) — a void room carrying the per-fitting electrical tick (saved before v7.8).
+        // Never silently cleared: it still exports, and this says to use board isolation instead.
+        ...exportRows.filter((r) => r.voidType && r.elecIso)
+          .map((r) => mkFlag("VOID_ROOM_FITTING_ISO", "FLAG",
+            `FLAG — ${r.name}: a void room has the per-fitting electrical isolation tick (EL). Void rooms take circuit board isolation instead (BMLJ00830/00831): untick EL and tick "Board iso".`,
+            { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
+        // v7.8 item 3 — a finding with no room cannot be matched to its report section.
+        ...(findings.some((x) => x.room == null)
+          ? [mkFlag("FINDING_NO_ROOM", "FLAG", `FLAG — ${findings.filter((x) => x.room == null).length} assessment-finding marker(s) have NO ROOM. Select each and assign its room, so the report check can match it.`)] : []),
+        // v7.8 item 10(b) — a name with an unclosed bracket was cut ("Living Room (N", BMLJ00831).
+        ...rooms.filter((r) => nameHasUnclosedBracket(r.name))
+          .map((r) => mkFlag("ROOM_NAME_UNCLOSED_BRACKET", "FLAG",
+            `FLAG — room "${r.name}" has an unclosed bracket. Was the name cut off? Correct it before export — the quote prints it as typed.`,
+            { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
         // v7.0 item 1 — floor covering is REQUIRED on floor-strip scope; never defaulted.
         ...roomRows().filter((r) => r.floorCovUnset)
           .map((r) => mkFlag("FLOOR_COVERING_NOT_SET", "ERROR",
@@ -1011,7 +1159,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // identify it. Never auto-named, so it must be flagged.
         ...rooms.filter((r) => r.void_type && !r.name?.trim())
           .map((r) => mkFlag("VOID_ROOM_NOT_NAMED", "ERROR",
-            `ERROR — a ${r.void_type === "roof_void" ? "roof" : "ceiling"} void room has NO NAME. Type one — the app never names a room for you.`,
+            `ERROR — a ${r.void_type === "roof_void" ? "roof" : r.void_type === "subfloor" ? "subfloor" : "ceiling"} void room has NO NAME. Type one — the app never names a room for you.`,
             { room: "", floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
         // A room NAMED like a void but with no void_type is an ordinary room. Flag it rather than
         // reinterpret it — inferring scope from a room name is the BMLJ00685 A6 defect class.
@@ -1074,5 +1222,5 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
 
   return { scaleOfFloor, scaleOf, wallInsulationOn, fmt, chOf, roomCH, wallEffHeight, lenOf, cabHOf, cabFaceOf, qtyOf, shapeLabel,
            roomRows, computePropertyTotals, computeInsulationRemoval, computeEquipment, computeContainmentZones,
-           round2, buildExport, mkFlag };
+           computeFindings, scopeLegendEntries, markerLegendEntries, round2, buildExport, mkFlag };
 }
