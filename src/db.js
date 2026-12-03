@@ -48,6 +48,26 @@ export async function putJob(meta) {
   await reqToPromise(store.put(meta));
 }
 
+// v7.9 item 16 (BMLJ00849) — the stale-editor WRITE guard. The open editor once saved over a direct
+// IndexedDB write when it closed. Write only if the stored record is still the one this editor last
+// loaded or wrote (same savedAt); the read and the put share ONE readwrite transaction, so nothing can
+// land between them. A missing record (new job) is written. Returns {ok, storedSavedAt}.
+export async function putJobIfUnchanged(meta, expectedSavedAt) {
+  const store = await tx("jobs", "readwrite");
+  return new Promise((resolve, reject) => {
+    const g = store.get(meta.id);
+    g.onerror = () => reject(g.error);
+    g.onsuccess = () => {
+      const cur = g.result;
+      const curAt = cur ? (cur.savedAt ?? null) : null;
+      if (cur && curAt !== (expectedSavedAt ?? null)) { resolve({ ok: false, storedSavedAt: curAt }); return; }
+      const p = store.put(meta);
+      p.onsuccess = () => resolve({ ok: true, storedSavedAt: meta.savedAt ?? null });
+      p.onerror = () => reject(p.error);
+    };
+  });
+}
+
 // v5.0 — a job's plan images are keyed per floor. The FIRST floor keeps the bare jobId key so
 // every pre-v5 job's image is found exactly where it already is (no migration, no orphans);
 // additional floors use `${jobId}::${floorId}`.
