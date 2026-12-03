@@ -32,6 +32,8 @@ export const LEFT_BAR_CATS = [catById("condition2"), ...CATS.filter((c) => c.id 
 // v6.0 item 3 — categories that can carry an insulation-removal flag. A strip-ceiling and a
 // roof-void shape routinely cover the SAME void from two directions; where both are flagged the
 // overlap must be counted ONCE (see computeInsulationRemoval).
+// v7.9 item 15b — a contingent rect narrower than this (m) is flagged as a likely wall strip.
+export const CONT_THIN_M = 0.3;
 export const INSULATION_CATS = new Set(["roof_void_decon", "ceiling_strip"]);
 
 // Void-room types. v6.0 RETIRES ceiling_void (Jordan 7 Aug 2026): a ceiling void between two
@@ -264,7 +266,7 @@ export const keepDrawnShape = (s, zoom) => {
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v7.8";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v7.9";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -372,7 +374,10 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   // are not the same job. face = perimeter x height (Jordan ruling, 26 Jul 2026 — supersedes the
   // footprint/depth-ratio method). Height comes from the shape's own selector (s.cabH), so it is
   // chosen in the app and computed BEFORE export.
-  const cabHOf = (s) => parseFloat(s.cabH) || null;      // null = not yet selected
+  const cabHOf = (s) => parseFloat(s.cabH) || null;
+  // v7.9 item 15b — the run of a contingent wall strip is the rect's LONG side (m)
+  const contWallLenOf = (s) => Math.max(Math.abs(s.w), Math.abs(s.h)) * (scaleOf(s) || 0);
+  const contThin = (s) => s.cat === "contingent" && s.type === "rect" && Math.min(Math.abs(s.w), Math.abs(s.h)) * (scaleOf(s) || 0) < CONT_THIN_M;      // null = not yet selected
   const cabFaceOf = (s) => {
     const sc = scaleOf(s);
     if (!sc) return 0;
@@ -393,6 +398,9 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     if (s.type === "rect") {
       const area = s.w * s.h * sc * sc;
       if (s.cat === "cabinetry") return cabFaceOf(s);     // FACE m², not footprint
+      // v7.9 item 15b (BMLJ00849) — a contingent strip ticked "On wall" is a FULL-HEIGHT wall area:
+      // its long side x the room ceiling height, never its plan area. Explicit tick only, never inferred.
+      if (s.cat === "contingent" && s.onWall) return contWallLenOf(s) * roomCH(s.room);
       return area;                                       // condition2 -> footprint (combined later)
     }
     const len = lenOf(s);
@@ -410,6 +418,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       if (!h) return `${fmt(L)}×${fmt(W)} m — set height ⚠`;
       return `${fmt(L)}×${fmt(W)} m, h=${fmt(h, 2)} = ${fmt(q)} m² face`;
     }
+    if (s.cat === "contingent" && s.onWall) return `${fmt(contWallLenOf(s))}×${fmt(roomCH(s.room))} m wall = ${fmt(q)} m²`;
     if (s.type === "rect") {
       const L = s.w * sc, W = s.h * sc;
       return s.cat === "condition2" ? `${fmt(L)}×${fmt(W)} m = ${fmt(q)} m² fp` : `${fmt(L)}×${fmt(W)} m = ${fmt(q)} m²`;
@@ -657,10 +666,13 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       // contingent_m2 (unchanged in meaning).
       const contShapes = rs.filter((s) => s.cat === "contingent");
       row.contWorking = {
-        shapes: contShapes.map((s) => ({ w: round2(s.w * rowScale), l: round2(s.h * rowScale), m2: round2(qtyOf(s) || 0) })),
+        // v7.9 item 15b — an "On wall" strip adds wall: true and h (the room ceiling height); its
+        // m2 is long side x h. A plan strip is unchanged (no wall/h keys).
+        shapes: contShapes.map((s) => ({ w: round2(s.w * rowScale), l: round2(s.h * rowScale), m2: round2(qtyOf(s) || 0),
+          ...(s.onWall ? { wall: true, h: round2(roomCH(s.room)) } : {}) })),
         m2: round2(row.counts.contingent || 0),
         working: contShapes.length
-          ? contShapes.map((s) => `(${round2(s.w * rowScale)}×${round2(s.h * rowScale)})`).join(" + ") + ` = ${round2(row.counts.contingent || 0)} m²`
+          ? contShapes.map((s) => s.onWall ? `(${round2(contWallLenOf(s))}×${round2(roomCH(s.room))} wall)` : `(${round2(s.w * rowScale)}×${round2(s.h * rowScale)})`).join(" + ") + ` = ${round2(row.counts.contingent || 0)} m²`
           : "no contingent drawn",
       };
       // v5.0 — a VOID ROOM carries its own decon + insulation rather than feeding the job-wide
@@ -670,15 +682,27 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         const dec = vs.reduce((a, s) => a + (qtyOf(s) || 0), 0);
         const batts = vs.filter((s) => s.insulation && s.insulationType === "batts").reduce((a, s) => a + (qtyOf(s) || 0), 0);
         const blown = vs.filter((s) => s.insulation && s.insulationType === "blown_in").reduce((a, s) => a + (qtyOf(s) || 0), 0);
+        // v7.9 item 15a (BMLJ00849) — "Visibly affected only": the void is drawn whole, and the
+        // assessor TYPES the visibly affected area on the void room. decon_m2 (the priced figure)
+        // is that typed area; the drawn area rides as decon_drawn_m2. Not typed = the drawn area,
+        // exported with VOID_AFFECTED_NOT_SET. Never a ratio, never inferred.
+        const mode = property.roof_void_mode || "all_surfaces";
+        const aff = parseFloat(room.affected_m2);
+        const useAff = mode === "visibly_affected" && aff > 0;
+        row.voidAffectedUnset = mode === "visibly_affected" && dec > 0 && !useAff;
+        row.voidAffectedOver = useAff && round2(aff) > round2(dec);
         row.voidWork = {
           void_type: room.void_type,
-          decon_m2: round2(dec), insulation_batts_m2: round2(batts), insulation_blown_m2: round2(blown),
+          decon_mode: mode, decon_drawn_m2: round2(dec),
+          decon_basis: useAff ? "visibly_affected_entered" : "drawn",
+          decon_m2: round2(useAff ? aff : dec), insulation_batts_m2: round2(batts), insulation_blown_m2: round2(blown),
           shapes: vs.map((s) => ({ w: round2(s.w * rowScale), l: round2(s.h * rowScale), m2: round2(qtyOf(s) || 0),
             insulation: !!s.insulation, insulationType: s.insulation ? s.insulationType : null })),
           working: vs.length
             ? vs.map((s) => `(${round2(s.w * rowScale)}×${round2(s.h * rowScale)})`).join(" + ") + ` = ${round2(dec)} m² decon`
             : "no void decon zone drawn",
         };
+        if (useAff) row.voidWork.working += ` drawn; visibly affected ${round2(aff)} m² entered`;
       }
       return row;
     }).filter(Boolean);
@@ -844,6 +868,15 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       else if (c.id === "cabinetry") text = cs.some((s) => !cabHOf(s))
         ? "height not set ⚠" : `${fmt(round2(sum(cs, qtyOf)))} m² face`;
       else if (c.id === "wall_strip") text = `${fmt(round2(sum(cs, qtyOf)))} m² · ${fmt(round2(sum(cs.filter((s) => !s.skirtingOnly), lenOf)))} Lm`;
+      // v7.9 item 15a — in "Visibly affected only" the void legend prints the ENTERED area, not the
+      // whole drawn void (BMLJ00849 printed 111.92 m²). Shapes outside a void room keep the drawn sum.
+      else if (c.id === "roof_void_decon" && property.roof_void_mode === "visibly_affected") {
+        const vr = rowsF.filter((r) => r.voidWork);
+        const inVoid = new Set(vr.map((r) => r.roomId));
+        const loose = round2(sum(cs.filter((s) => !inVoid.has(s.room)), qtyOf));
+        text = vr.some((r) => r.voidAffectedUnset) ? "visibly affected area not set ⚠"
+          : `${fmt(round2(vr.reduce((a, r) => a + r.voidWork.decon_m2, 0) + loose))} m² visibly affected`;
+      }
       else text = `${fmt(round2(sum(cs, qtyOf)))} m²`;
       out.push({ color: c.color, kind: c.kind, label: c.label, text });
       // v7.5 item 3 — the insulation-flagged wall strip gets its own swatch variant + line
@@ -905,6 +938,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       multifloor_model: "v5.0 — a job has FLOORS. floors[] carries each floor's own calibration; every room carries `floor` (the floor's TYPED label, never invented by the app — it may be \"\" if unlabelled) and `void_type`. PROPERTY SCOPE IS ENTERED ONCE PER JOB and is therefore already a combined total across every floor, including floor_protection_m2 — there is nothing to merge or de-duplicate, and a consumer must NOT attempt to. VOID ROOMS: void_type is `ceiling_void` (between an upper and a lower floor) or `roof_void` (between the top floor and the roof), and is ALWAYS an explicit human selection. Key off void_type ONLY — NEVER off the room name, which is free text: a room named \"understair void\" with void_type null is an ORDINARY room and is flagged, not reinterpreted. A void room carries decon_m2 + insulation_batts_m2 + insulation_blown_m2 + void_decon{} and is otherwise an ordinary room (own ceiling height, containment, strip). property.roof_void is GONE unless a legacy job still has roof-void shapes outside a void room, in which case it is present AND a hard ERROR flag is raised — never silently dropped.",
       condition2_model: "v5.0 — condition2_net_m2 is the PRICED figure and it is ALREADY NETTED. SURFACE: all Condition 2 shapes in a room are UNIONED (with near-coincident edges snapped within ~25 mm first, because shapes drawn by hand to abut are never numerically coincident — measured 12.9 mm and 19.3 mm on real markup — and an un-snapped union keeps the internal wall it exists to remove), then surface = 2 x union_area + union_perimeter x ceiling_height. Floor and ceiling are AREAS (2 x union area); walls are PERIMETER x height. The earlier footprint x (2 + H) form is DEAD: it multiplied the floor AREA by the height to get the wall term, which is only correct in a 4 x 4 m room — it under-read small rooms (1x1: -62%) and over-read large ones (10x10: +49%). NET: surface minus (wall_strip + ceiling_strip + floor_strip), because a stripped surface is already paid for twice (strip rate + cavity remediation) and must not be charged a third time as a Condition 2 clean. A per-shape height override (c2H) puts a shape in its own height group for double-height stairwells and raked ceilings. condition2_m2 is an ALIAS OF THE NET so no consumer can accidentally read the gross; the gross is condition2_surface_m2 (audit only). 'Full strip' no longer exists — floor_strip and ceiling_strip are separate overlays.",
       // v7.5 — ADDITIVE ONLY. markup_convention above is deliberately unchanged (still MAJOR 7).
+      v7_9_model: "v7.9 (BMLJ00849 capture items 15 and 16, Jordan go-ahead 4 Dec 2026) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (15a) VOID ROOMS: rooms[].decon_mode and rooms[].void_decon.decon_mode = property.roof_void_mode; rooms[].decon_drawn_m2 and void_decon.decon_drawn_m2 = the drawn void area; void_decon.decon_basis 'drawn' | 'visibly_affected_entered'. In 'visibly_affected' mode with an area typed on the void room, decon_m2 IS that typed area (the priced figure); otherwise decon_m2 = the drawn area, as before, and VOID_AFFECTED_NOT_SET (FLAG) is raised when the mode is visibly_affected. VOID_AFFECTED_EXCEEDS_DRAWN (FLAG) when the typed area is larger than the drawn void. Insulation stays the drawn area. (15b) CONTINGENT ON WALL: a contingent rect ticked 'On wall (full height)' exports long side x the room ceiling height as its m2 (contingent_m2 and contingent.shapes[] carry it; the shape gains wall: true, h). A contingent rect under 300 mm wide and not ticked raises CONTINGENT_THIN_NOT_WALL (FLAG). (16) behavioural: the editor never writes over a job record that changed in the store since it loaded it (no schema change).",
       v7_8_model: "v7.8 (Jordan rulings 9 Oct to 27 Nov 2026) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (3) findings: top-level [{kind, room, floor, x, y}] for the assessment-findings markers (finding_moisture, finding_fungal_room_air, finding_fungal_cavity, finding_fungal_surface, finding_thermal); x, y in plan px of that floor. NEVER equipment, never counted in any *_count, never priced. (5) void_type may be \"subfloor\" (Subfloor void room, badge SUBFLOOR). (6) rooms[].containment_barriers[].method \"zip_wall\" | \"tape_seal\" (tape seal = a door taped shut airtight, not a thoroughfare; price list containment_tape_seal_each, CONT7); absent on older exports = zip wall. (7) window_ac_count per room (where markers exist) and on property, beside the split AC counts: a disused window unit is contained in situ, no line. (9) rooms[].floor_covering_label beside floor_covering_detail, and rooms[].floor_strip.shapes[] {w, l, m2, floor_covering_detail, floor_covering_label}; the priced value floor_covering_type is unchanged. (10a) rooms[].circuit_board_isolation (bool; only a void room can be true) = electrical_isolation_each.roof_void_circuit_board_isolation; void rooms no longer offer the per-fitting tick. New flags: ISO_COUNT_MISSING (ERROR), VOID_ROOM_FITTING_ISO (FLAG), FINDING_NO_ROOM (FLAG), ROOM_NAME_UNCLOSED_BRACKET (FLAG).",
       v7_7_model: "v7.7 (Jordan 13 Nov 2026) — ADDITIVE: property.asbestos_tests (number) = how many asbestos identification tests when asbestos_testing is true, else 0. quantify_quote.py already reads it (asbestos_tests x asbestos_test_each; 0 = a quantity-0 line, count confirmed on site). Asbestos testing ticked with no count raises ASBESTOS_TEST_COUNT_NOT_SET (FLAG). markup_convention unchanged.",
       v7_6_model: "v7.6 (Jordan 13 Nov 2026) — property.contents_inventory RE-TYPED from boolean to \"included\" | \"optional\" | false. \"included\" = the inventory is priced in the base; \"optional\" = an #OPTIONAL# quote line; false = not selected (engine spec 19 default: optional). A job saved before v7.6 with true exports \"included\". Engine readiness: quantify_quote.py inventory_mode() (engine v7.59) reads true, \"included\" and \"optional\". markup_convention unchanged.",
@@ -920,6 +954,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         void_type: r.voidType || null,
         ...(r.voidWork ? {
           decon_m2: r.voidWork.decon_m2,
+          decon_mode: r.voidWork.decon_mode, decon_drawn_m2: r.voidWork.decon_drawn_m2,   // v7.9 item 15a
           insulation_batts_m2: r.voidWork.insulation_batts_m2,
           insulation_blown_m2: r.voidWork.insulation_blown_m2,
           void_decon: r.voidWork,
@@ -1171,6 +1206,21 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           .map((r) => mkFlag("VOID_DECON_MODE_NONE", "FLAG",
             `FLAG — void room "${r.name}" has ${round2(r.counts.roof_void_decon)} m² drawn but Roof void decon is set to "None". The area is exported, NOT zeroed — reconcile before pricing.`,
             { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
+        // v7.9 item 15a/15b (BMLJ00849)
+        ...roomRows().filter((r) => r.voidAffectedUnset)
+          .map((r) => mkFlag("VOID_AFFECTED_NOT_SET", "FLAG",
+            `FLAG — void room "${r.name}": Roof void decon is "Visibly affected only" but no visibly affected area is entered on the room, so the WHOLE drawn ${round2(r.voidWork.decon_drawn_m2)} m² is exported as decon_m2. Type the visibly affected m² on the void room.`,
+            { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
+        ...roomRows().filter((r) => r.voidAffectedOver)
+          .map((r) => mkFlag("VOID_AFFECTED_EXCEEDS_DRAWN", "FLAG",
+            `FLAG — void room "${r.name}": the visibly affected area (${r.voidWork.decon_m2} m²) is MORE than the drawn void (${r.voidWork.decon_drawn_m2} m²). Exported as entered — check it.`,
+            { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
+        ...shapes.filter((s) => contThin(s) && !s.onWall).map((s) => {
+          const r = rooms.find((x) => x.id === s.room);
+          return mkFlag("CONTINGENT_THIN_NOT_WALL", "FLAG",
+            `FLAG — ${r ? `"${r.name}"` : "an unassigned"} contingent strip is under ${CONT_THIN_M * 1000} mm wide and exports its PLAN area (${round2(qtyOf(s) || 0)} m²). If it marks a wall, select it and tick "On wall (full height)".`,
+            r ? { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" } : undefined);
+        }),
         ...roomRows().filter((r) => r.floorMismatch)
           .map((r) => mkFlag("ROOM_FLOOR_MISMATCH", "ERROR",
             `ERROR — ${r.name}: contains shapes drawn on a different floor to the room itself. Those shapes' coordinates and scale disagree — reassign them, do not price this room.`,

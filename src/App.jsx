@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from "react";
 import { flushSync } from "react-dom";
 import NumField from "./NumField.jsx";
 import { flushNumFields } from "./numText.js";
-import { listJobs, getJob, putJob, deleteJob as dbDeleteJob, getImageBlob, putImageBlob, deleteImageBlob, imageKeyFor, dataURLToBlob, blobToDataURL } from "./db.js";
+import { listJobs, getJob, putJobIfUnchanged, deleteJob as dbDeleteJob, getImageBlob, putImageBlob, deleteImageBlob, imageKeyFor, dataURLToBlob, blobToDataURL } from "./db.js";
 // v7.0 item 8 — equipment marker icons (CO 2026-08-27, supplied in _Artifact and HTML App
 // Masters/assets/, downscaled to 96px before bundling).
 import iconSplitAcInsitu from "./assets/icon_split_ac_decon_insitu.png";
@@ -169,6 +169,10 @@ export default function App() {
   const commitPendingEdits = () => flushSync(() => flushNumFields());
   const fresh = (name) => (...args) => { commitPendingEdits(); return latest.current[name](...args); };
   const loadedRef = useRef(false); // suppress autosave during hydration
+  // v7.9 item 16 — savedAt of the stored record this editor last loaded or wrote (null = none yet).
+  // persistMeta refuses to write over a record whose savedAt has moved on (a direct store write).
+  const storedAtRef = useRef(null);
+  const conflictWarned = useRef(false);
   const pendingRescale = useRef(null); // {w,h} of original image when importing a markup-only project
   const taRef = useRef(null);
 
@@ -201,6 +205,7 @@ export default function App() {
   // ---------- job lifecycle ----------
   const newJob = () => {
     const id = String(Date.now());
+    storedAtRef.current = null; conflictWarned.current = false;
     setJobId(id); setJobName(""); setRooms([]); setActiveRoom(null);
     setShapes([]); setSelId(null); setUndoStack([]);
     setMarkers([]); setSelMarkerId(null);
@@ -229,6 +234,7 @@ export default function App() {
       if (!blob) alert("Floor plan image missing — re-load the image; markup is intact.");
       else src = await blobToDataURL(blob);
     }
+    storedAtRef.current = meta.savedAt ?? null; conflictWarned.current = false;
     setJobId(id); setJobName(meta.name || ""); setRooms(mig.rooms);
     setActiveRoom(mig.rooms.find((r) => r.floorId === af)?.id ?? null);
     setShapes(mig.shapes); setFloors(mig.floors); setActiveFloor(af);
@@ -317,7 +323,16 @@ export default function App() {
         imgW: w, imgH: h,
         savedAt: new Date().toISOString(),
       };
-      await putJob(meta);
+      const w8 = await putJobIfUnchanged(meta, storedAtRef.current);
+      if (!w8.ok) {
+        setSaveState("conflict");
+        if (!conflictWarned.current) {
+          conflictWarned.current = true;
+          alert("This job was changed outside this tab since you opened it, so this tab did NOT save over it. Your edits in this tab are not saved. Export PROJECT JSON from this tab if you need them, then reopen the job from the list to load the stored version.");
+        }
+        return;
+      }
+      storedAtRef.current = meta.savedAt;
       const entry = { id: jobId, name: jobName || "Unnamed job", savedAt: meta.savedAt };
       setIndex((prev) => [entry, ...prev.filter((j) => j.id !== jobId)]);
       setSaveState("saved");
@@ -737,6 +752,13 @@ export default function App() {
       { label: "Ceiling cavity decontamination", text: `${fmt(v)} m²` },
     ];
     if (c.id === "contingent") return [{ label: "Contingent (provisional)", text: `${fmt(v)} m²` }];
+    // v7.9 item 15a — a void room in "Visibly affected only" shows the PRICED (typed) area, drawn below
+    if (c.id === "roof_void_decon" && row.voidWork && row.voidWork.decon_mode === "visibly_affected") return [
+      row.voidAffectedUnset
+        ? { label: "Void decon — visibly affected", text: "set affected m² ⚠", danger: true }
+        : { label: "Void decon — visibly affected", text: `${fmt(row.voidWork.decon_m2)} m²` },
+      { label: "  drawn void", text: `${fmt(row.voidWork.decon_drawn_m2)} m²`, sub: true },
+    ];
     return [{ label: c.label, text: `${fmt(v)} m²` }];
   };
 
@@ -1037,6 +1059,8 @@ export default function App() {
       // v7.5 — the PROJECT-file migration is shared with the headless re-export (quantities.js).
       const mig = migrateProjectFile(d);
       const { shapes, convertedFullStrip, activeFloor: af } = mig;
+      // importing INTO the open job is the user's own overwrite: keep this editor's savedAt so it saves
+      if (id !== jobId) { storedAtRef.current = null; conflictWarned.current = false; }
       setJobId(id); setJobName(mig.jobName); setRooms(mig.rooms);
       setActiveRoom(mig.rooms.find((r) => r.floorId === af)?.id ?? null);
       setShapes(mig.shapes); setFloors(mig.floors); setActiveFloor(af);
@@ -1190,7 +1214,8 @@ export default function App() {
   const selMarker = markers.find((m) => m.id === selMarkerId);
   const measLen = measure ? Math.hypot(measure.x2 - measure.x1, measure.y2 - measure.y1) : 0;
   const labelFs = Math.max(11 / zoom, 2);
-  const saveLabel = { idle: "", dirty: "Unsaved…", saving: "Saving…", saved: "Saved ✓", error: "SAVE FAILED — export project JSON now" }[saveState];
+  const saveLabel = { idle: "", dirty: "Unsaved…", saving: "Saving…", saved: "Saved ✓", error: "SAVE FAILED — export project JSON now",
+    conflict: "NOT SAVED — job changed elsewhere; reopen it" }[saveState];
   const versionStamp = `${APP_VERSION}${BUILD_DATE ? ` · ${BUILD_DATE}` : ""}`;
 
   // ---------- modals (shared between views) ----------
@@ -1373,7 +1398,7 @@ export default function App() {
       <div style={st.panel} data-left-bar="">
         <div style={{ ...st.row, justifyContent: "space-between" }}>
           <span style={{ ...st.brand, cursor: "pointer" }} onClick={() => { fresh("persistMeta")(); listJobs().then(setIndex); setView("home"); }}>← JOBS</span>
-          <span style={{ ...st.meta, color: saveState === "error" ? "#c62828" : "#5b6270" }}>{saveLabel}</span>
+          <span style={{ ...st.meta, color: saveState === "error" || saveState === "conflict" ? "#c62828" : "#5b6270" }}>{saveLabel}</span>
         </div>
         {/* v7.8 item 2 (Jordan 27 Nov 2026) — a request for an app change, saved as a file for the refinement inbox */}
         <button style={{ ...btn(false), padding: "4px 8px", fontSize: 11.5 }} data-testid="request-change"
@@ -1526,6 +1551,12 @@ export default function App() {
                       {r.void_type && (
                         <label style={tiny} title="Circuit board isolation for works in this void (priced once, not per fitting)">
                           <input type="checkbox" data-testid="board-iso" checked={!!r.boardIso} onChange={(e) => upd({ boardIso: e.target.checked })} />Board iso
+                        </label>
+                      )}
+                      {/* v7.9 item 15a — "Visibly affected only": the assessor types the affected m² on the void room */}
+                      {r.void_type && property.roof_void_mode === "visibly_affected" && (
+                        <label style={tiny} title="Visibly affected area of this void (m²). Priced as decon instead of the whole drawn void.">Affected
+                          <NumField style={{ ...st.chInput, width: 44 }} data-testid="void-affected" value={r.affected_m2 ?? ""} onCommit={(v) => upd({ affected_m2: v })} />m²
                         </label>
                       )}
                       {/* v7.0 item 9 — EF = electrical fittings on linings being stripped; PF = plumbing fixtures */}
@@ -1771,6 +1802,13 @@ export default function App() {
                       </>
                     );
                   })()}
+                  {/* v7.9 item 15b — a contingent strip on a wall is full height (long side x room CH) */}
+                  {sel.cat === "contingent" && sel.type === "rect" && (
+                    <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5 }}>
+                      <input type="checkbox" data-testid="cont-on-wall" checked={!!sel.onWall}
+                        onChange={(e) => { pushUndo(); const v = e.target.checked; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, onWall: v } : s)); }} /> On wall (full height)
+                    </label>
+                  )}
                   {sel.cat === "condition2" && (
                     <div style={st.row}>
                       <span style={st.meta}>Height override (m):</span>

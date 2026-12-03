@@ -29,8 +29,8 @@ test("4: a job saved before v7.7 (no asbestos_tests key) still exports, as 0", (
   assert.equal(exp({ asbestos_testing: true, asbestos_tests: undefined }).property.asbestos_tests, 0);
 });
 
-test("5: the v7_7_model note is carried (source now v7.8)", () => {
+test("5: the v7_7_model note is carried (source now v7.9)", () => {
   const e = exp({ asbestos_testing: true, asbestos_tests: 2 });
-  assert.match(e.source, /v7\.8$/);
+  assert.match(e.source, /v7\.9$/);
   assert.match(e.v7_7_model, /asbestos_tests/);
 });
