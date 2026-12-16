@@ -143,6 +143,9 @@ export const FINDING_KINDS = [
   { id: "finding_fungal_cavity",   label: "Elevated fungal sample: cavity" },
   { id: "finding_fungal_surface",  label: "Elevated fungal sample: surface" },
   { id: "finding_thermal",         label: "Thermal anomaly" },
+  // v7.11 (Jordan 10 Dec 2026 request, ruled 11 Dec, PA-2026-12-11-06)
+  { id: "finding_water_damage",    label: "Visible water damage" },
+  { id: "finding_mould_growth",    label: "Visible mould growth" },
 ];
 export const findingKindById = (id) => FINDING_KINDS.find((k) => k.id === id);
 
@@ -266,7 +269,7 @@ export const keepDrawnShape = (s, zoom) => {
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v7.10";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v7.11";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -534,7 +537,10 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           row.wallWorking = {
             lines: cs.map((s) => ({ length_m: round2(lenOf(s)), height_m: s.skirtingOnly ? null : round2(wallEffHeight(s)),
               m2: round2(qtyOf(s) || 0), cornice: !!s.cornice, skirting: !!s.skirting, skirtingOnly: !!s.skirtingOnly,
-              insulation_removal: wallInsulationOn(s) })),
+              insulation_removal: wallInsulationOn(s),
+              // v7.11 (PA-2026-12-12-05) — a wall whose linings come off BOTH faces is one cavity: the two
+              // faces carry the same pair id, and the owner room counts the open frame once (DC01).
+              ...(s.bothFacesPair ? { both_faces_pair: s.bothFacesPair, cavity_owner: !!s.cavityOwner } : {}) })),
             linm: 0, m2: 0, // filled in after loop once row.wallLinm/counts settle
             working: cs.length
               ? cs.map((s) => s.skirtingOnly ? `${round2(lenOf(s))}m skirting-only` : `${round2(lenOf(s))}×${round2(wallEffHeight(s))}`).join(" + ")
@@ -938,6 +944,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       multifloor_model: "v5.0 — a job has FLOORS. floors[] carries each floor's own calibration; every room carries `floor` (the floor's TYPED label, never invented by the app — it may be \"\" if unlabelled) and `void_type`. PROPERTY SCOPE IS ENTERED ONCE PER JOB and is therefore already a combined total across every floor, including floor_protection_m2 — there is nothing to merge or de-duplicate, and a consumer must NOT attempt to. VOID ROOMS: void_type is `ceiling_void` (between an upper and a lower floor) or `roof_void` (between the top floor and the roof), and is ALWAYS an explicit human selection. Key off void_type ONLY — NEVER off the room name, which is free text: a room named \"understair void\" with void_type null is an ORDINARY room and is flagged, not reinterpreted. A void room carries decon_m2 + insulation_batts_m2 + insulation_blown_m2 + void_decon{} and is otherwise an ordinary room (own ceiling height, containment, strip). property.roof_void is GONE unless a legacy job still has roof-void shapes outside a void room, in which case it is present AND a hard ERROR flag is raised — never silently dropped.",
       condition2_model: "v5.0 — condition2_net_m2 is the PRICED figure and it is ALREADY NETTED. SURFACE: all Condition 2 shapes in a room are UNIONED (with near-coincident edges snapped within ~25 mm first, because shapes drawn by hand to abut are never numerically coincident — measured 12.9 mm and 19.3 mm on real markup — and an un-snapped union keeps the internal wall it exists to remove), then surface = 2 x union_area + union_perimeter x ceiling_height. Floor and ceiling are AREAS (2 x union area); walls are PERIMETER x height. The earlier footprint x (2 + H) form is DEAD: it multiplied the floor AREA by the height to get the wall term, which is only correct in a 4 x 4 m room — it under-read small rooms (1x1: -62%) and over-read large ones (10x10: +49%). NET: surface minus (wall_strip + ceiling_strip + floor_strip), because a stripped surface is already paid for twice (strip rate + cavity remediation) and must not be charged a third time as a Condition 2 clean. A per-shape height override (c2H) puts a shape in its own height group for double-height stairwells and raked ceilings. condition2_m2 is an ALIAS OF THE NET so no consumer can accidentally read the gross; the gross is condition2_surface_m2 (audit only). 'Full strip' no longer exists — floor_strip and ceiling_strip are separate overlays.",
       // v7.5 — ADDITIVE ONLY. markup_convention above is deliberately unchanged (still MAJOR 7).
+      v7_11_model: "v7.11 (Jordan rulings 11 to 16 Dec 2026, PA-2026-12-11-06, PA-2026-12-12-05, PA-2026-12-14-04) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (1) findings[].kind may also be finding_water_damage (Visible water damage) or finding_mould_growth (Visible mould growth); still never equipment, never counted, never priced. (2) rooms[].wall_strip.lines[] may carry both_faces_pair (a pair id shared by the two faces of one wall, each face drawn in its own room) and cavity_owner (true on the face whose room counts the open frame once for DC01); absent = one face only, as before. WALL_PAIR_INCOMPLETE (ERROR) when a pair id is not on exactly two lines; WALL_PAIR_NO_OWNER (FLAG) when neither face is the owner (the engine then takes the first in export order). (3) CEILING_HEIGHT_NOT_SET (ERROR): a room with markup whose ceiling height is blank, 0 or not a number (the maths uses 2.4 m); C2 rooms keep C2_NO_CEILING_HEIGHT. (4) behavioural: Tier 1 no-dimension images paint out the plan's own size and length labels (found by text recognition, checked and added to by hand, saved per floor as floors[].eraseBoxes); no quantity changes.",
       v7_10_model: "v7.10 (Jordan 14 Dec 2026, BMLJ00879) — ONE FLAG REMOVED: C2_SURFACE_OVER_STRIPPED no longer fires (advisory only; no reader priced from it). No key added, removed, renamed or re-typed; no quantity changes; markup_convention unchanged.",
       v7_9_model: "v7.9 (BMLJ00849 capture items 15 and 16, Jordan go-ahead 4 Dec 2026) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (15a) VOID ROOMS: rooms[].decon_mode and rooms[].void_decon.decon_mode = property.roof_void_mode; rooms[].decon_drawn_m2 and void_decon.decon_drawn_m2 = the drawn void area; void_decon.decon_basis 'drawn' | 'visibly_affected_entered'. In 'visibly_affected' mode with an area typed on the void room, decon_m2 IS that typed area (the priced figure); otherwise decon_m2 = the drawn area, as before, and VOID_AFFECTED_NOT_SET (FLAG) is raised when the mode is visibly_affected. VOID_AFFECTED_EXCEEDS_DRAWN (FLAG) when the typed area is larger than the drawn void. Insulation stays the drawn area. (15b) CONTINGENT ON WALL: a contingent rect ticked 'On wall (full height)' exports long side x the room ceiling height as its m2 (contingent_m2 and contingent.shapes[] carry it; the shape gains wall: true, h). A contingent rect under 300 mm wide and not ticked raises CONTINGENT_THIN_NOT_WALL (FLAG). (16) behavioural: the editor never writes over a job record that changed in the store since it loaded it (no schema change).",
       v7_8_model: "v7.8 (Jordan rulings 9 Oct to 27 Nov 2026) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (3) findings: top-level [{kind, room, floor, x, y}] for the assessment-findings markers (finding_moisture, finding_fungal_room_air, finding_fungal_cavity, finding_fungal_surface, finding_thermal); x, y in plan px of that floor. NEVER equipment, never counted in any *_count, never priced. (5) void_type may be \"subfloor\" (Subfloor void room, badge SUBFLOOR). (6) rooms[].containment_barriers[].method \"zip_wall\" | \"tape_seal\" (tape seal = a door taped shut airtight, not a thoroughfare; price list containment_tape_seal_each, CONT7); absent on older exports = zip wall. (7) window_ac_count per room (where markers exist) and on property, beside the split AC counts: a disused window unit is contained in situ, no line. (9) rooms[].floor_covering_label beside floor_covering_detail, and rooms[].floor_strip.shapes[] {w, l, m2, floor_covering_detail, floor_covering_label}; the priced value floor_covering_type is unchanged. (10a) rooms[].circuit_board_isolation (bool; only a void room can be true) = electrical_isolation_each.roof_void_circuit_board_isolation; void rooms no longer offer the per-fitting tick. New flags: ISO_COUNT_MISSING (ERROR), VOID_ROOM_FITTING_ISO (FLAG), FINDING_NO_ROOM (FLAG), ROOM_NAME_UNCLOSED_BRACKET (FLAG).",
@@ -1245,6 +1252,21 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           .map((r) => mkFlag("C2_NO_CEILING_HEIGHT", "ERROR",
             `ERROR — ${r.name}: Condition 2 zone drawn with NO ceiling height set. The surface has been computed at the 2.4 m default — set the real height or confirm 2.4 is correct.`,
             { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
+        // v7.11 — a ceiling height of blank / 0 / text silently priced at 2.4 m (BMLJ00867, 10 Dec 2026:
+        // a master bedroom saved as 0 after being 2.4). C2 rooms are already caught above.
+        ...roomRows().filter((r) => r.any && !r.isUnassigned && !r.chSet && !(r.c2 && r.c2.shapes.length))
+          .map((r) => mkFlag("CEILING_HEIGHT_NOT_SET", "ERROR",
+            `ERROR — ${r.name}: ceiling height is not set (blank, 0 or not a number). Wall heights and areas have been computed at the 2.4 m default — set the real height.`,
+            { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
+        // v7.11 — both-faces wall pairs (PA-2026-12-12-05)
+        ...(() => {
+          const by = new Map();
+          shapes.filter((x) => x.cat === "wall_strip" && x.bothFacesPair).forEach((x) => by.set(x.bothFacesPair, [...(by.get(x.bothFacesPair) || []), x]));
+          return [...by.entries()].flatMap(([pid, ls]) => ls.length !== 2
+            ? [mkFlag("WALL_PAIR_INCOMPLETE", "ERROR", `ERROR — both-faces wall pair ${pid} is on ${ls.length} wall strip line(s), not 2. Pair each face with the other face's line, or clear the pairing.`)]
+            : !ls.some((x) => x.cavityOwner)
+              ? [mkFlag("WALL_PAIR_NO_OWNER", "FLAG", `FLAG — both-faces wall pair ${pid} has no owner room; the engine counts the cavity in the first room in export order. Choose which room counts it.`)] : []);
+        })(),
         // v7.5 item 5 — a barrier whose length cannot be computed (its floor is uncalibrated).
         ...exportRows.filter((r) => (r.barriers || []).some((b) => b.length_m == null))
           .map((r) => mkFlag("CONTAINMENT_LENGTH_MISSING", "FLAG",

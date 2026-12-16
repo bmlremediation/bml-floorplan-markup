@@ -37,6 +37,6 @@ test("the other C2 guards still fire: no ceiling height set is still an ERROR", 
 
 test("source reads v7.10 and the v7_10_model note is carried", () => {
   const e = wholeRoomCleanLocalStrip();
-  assert.equal(e.source, "bml-floorplan-markup v7.10");
+  assert.equal(e.source, "bml-floorplan-markup v7.11");
   assert.match(e.v7_10_model, /C2_SURFACE_OVER_STRIPPED/);
 });

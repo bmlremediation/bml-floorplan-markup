@@ -13,7 +13,10 @@ import { COMMIT_MS, pendingNumFields as pending, isValidNumText } from "./numTex
 // Values stay raw strings in state (the long-standing decimal-entry convention); consumers
 // parseFloat them exactly as before. Commits go through the caller's own setter, so they reach
 // the SAME autosave path as any other edit.
-export default function NumField({ value, onCommit, allowEmpty = false, inputMode = "decimal", ...rest }) {
+// v7.11 — `positive`: 0 or less is never committed (a ceiling height of 0 priced as 2.4 m without a
+// word, BMLJ00867 10 Dec 2026); on blur the box shows the last good value again.
+export default function NumField({ value, onCommit, allowEmpty = false, positive = false, inputMode = "decimal", ...rest }) {
+  const ok = (t) => isValidNumText(t, allowEmpty) && (!positive || String(t).trim() === "" || parseFloat(t) > 0);
   const ext = value == null ? "" : String(value);
   const [draft, setDraft] = useState(ext);
   const lastValid = useRef(ext);      // what state holds (or is about to hold)
@@ -42,7 +45,7 @@ export default function NumField({ value, onCommit, allowEmpty = false, inputMod
   const onChange = (e) => {
     const v = e.target.value;
     setDraft(v);
-    if (!isValidNumText(v, allowEmpty)) return;          // keep the last valid value in state
+    if (!ok(v)) return;          // keep the last valid value in state
     queued.current = v.trim();
     clearTimeout(timer.current);
     timer.current = setTimeout(flush, COMMIT_MS);
@@ -51,7 +54,7 @@ export default function NumField({ value, onCommit, allowEmpty = false, inputMod
   const onBlur = () => {
     focused.current = false;
     flush();
-    if (!isValidNumText(draft, allowEmpty)) setDraft(lastValid.current);   // visibly restore
+    if (!ok(draft)) setDraft(lastValid.current);   // visibly restore
   };
   const onKeyDown = (e) => { if (e.key === "Enter" || e.key === "Tab") flush(); };
 

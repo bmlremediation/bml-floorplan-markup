@@ -17,6 +17,9 @@ import iconFindAir from "./assets/icon_finding_fungal_room_air.svg";
 import iconFindCavity from "./assets/icon_finding_fungal_cavity.svg";
 import iconFindSurface from "./assets/icon_finding_fungal_surface.svg";
 import iconFindThermal from "./assets/icon_finding_thermal.svg";
+import iconFindWater from "./assets/icon_finding_water_damage.svg";     // v7.11 (PA-2026-12-11-06)
+import iconFindMould from "./assets/icon_finding_mould_growth.svg";
+import { ringColour } from "./dimErase.js";                              // v7.11 (PA-2026-12-14-04)
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
          FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
          FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge } from "./quantities.js";
@@ -60,6 +63,7 @@ const MARKER_ICONS = {
   afd: iconAfd, dehumidifier: iconDehum, drymatic_boost: iconDrymatic, window_ac: iconWindowAc,
   finding_moisture: iconFindMoisture, finding_fungal_room_air: iconFindAir, finding_fungal_cavity: iconFindCavity,
   finding_fungal_surface: iconFindSurface, finding_thermal: iconFindThermal,
+  finding_water_damage: iconFindWater, finding_mould_growth: iconFindMould,
 };
 const MARKER_KINDS = MARKER_KINDS_BASE.map((k) => ({ ...k, icon: MARKER_ICONS[k.id] }));
 const FINDING_KINDS = FINDING_KINDS_BASE.map((k) => ({ ...k, icon: MARKER_ICONS[k.id], finding: true }));
@@ -116,7 +120,11 @@ export default function App() {
   const [cabHgtCustom, setCabHgtCustom] = useState("");
   const [floorCov, setFloorCov] = useState(() => (floorCovById(loadUiPrefs().floorCov) ? loadUiPrefs().floorCov : ""));    // default covering for NEW floor-strip shapes ("" = not chosen)
   const [containMethod, setContainMethod] = useState("zip_wall");   // v7.8 item 6 — default for NEW containment lines
-  const [noDims, setNoDims] = useState(false);                      // v7.8 item 4 — Tier 1 no-dimensions overlay export (default off)
+  const [noDims, setNoDims] = useState(false);
+  // v7.11 (PA-2026-12-14-04) — dimension-label eraser: boxes saved on the floor (floor.eraseBoxes)
+  const [ocrMsg, setOcrMsg] = useState("");
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [eraseDraft, setEraseDraft] = useState(null);                      // v7.8 item 4 — Tier 1 no-dimensions overlay export (default off)
   const [requestOpen, setRequestOpen] = useState(false);            // v7.8 item 2 — "Request a change" dialog
   const [requestText, setRequestText] = useState("");
   const [isolate, setIsolate] = useState(false);   // v7.1 — dim every room except the active one (cosmetic only)
@@ -187,6 +195,7 @@ export default function App() {
   //     the exact silent-mispricing class this cycle has been eliminating.
   const activeFloorRec = floors.find((f) => f.id === activeFloor) || floors[0] || null;
   const calLine = activeFloorRec?.calLine ?? null;
+  const eraseBoxes = activeFloorRec?.eraseBoxes || [];
   const scale = activeFloorRec?.scale ?? null;
   const patchFloor = useCallback((floorId, patch) => {
     setFloors((a) => a.map((f) => f.id === floorId ? { ...f, ...(typeof patch === "function" ? patch(f) : patch) } : f));
@@ -393,6 +402,7 @@ export default function App() {
             patchFloor(fid, (fl) => ({
               calLine: fl.calLine ? { x1: fl.calLine.x1 * f, y1: fl.calLine.y1 * f, x2: fl.calLine.x2 * f, y2: fl.calLine.y2 * f } : fl.calLine,
               scale: fl.scale ? fl.scale / f : fl.scale,
+              ...(fl.eraseBoxes ? { eraseBoxes: fl.eraseBoxes.map((b) => ({ ...b, x: b.x * f, y: b.y * f, w: b.w * f, h: b.h * f })) } : {}),
             }));
           }
           if (!aspectOk) alert("Warning: this image's aspect ratio differs from the original plan — markup may be misaligned. Verify against the plan and re-check calibration with Measure before exporting.");
@@ -547,6 +557,11 @@ export default function App() {
       drag.current = { mode: "marker-move", id: m.id, sx: pt.x, sy: pt.y, orig: { ...m } };
       return;
     }
+    // v7.11 — eraser box: drag to add a box (even starting over another one); a plain click on a box removes it
+    if (tool === "erase") {
+      const hit = eraseBoxes.findIndex((b) => pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h);
+      setEraseDraft({ x: pt.x, y: pt.y, w: 0, h: 0 }); drag.current = { mode: "erase", x0: pt.x, y0: pt.y, hit }; return;
+    }
     if (tool === "calibrate") { setCalLine({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y }); drag.current = { mode: "cal" }; return; }
     if (tool === "measure")   { setMeasure({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y }); drag.current = { mode: "meas" }; return; }
   };
@@ -588,6 +603,8 @@ export default function App() {
       }));
     } else if (d.mode === "cal") {
       setCalLine((c) => { const p = axis({ x: c.x1, y: c.y1 }, pt); return { ...c, x2: p.x, y2: p.y }; });
+    } else if (d.mode === "erase") {
+      setEraseDraft(norm(d.x0, d.y0, pt.x, pt.y, {}));
     } else if (d.mode === "meas") {
       setMeasure((c) => { const p = axis({ x: c.x1, y: c.y1 }, pt); return { ...c, x2: p.x, y2: p.y }; });
     }
@@ -596,6 +613,14 @@ export default function App() {
 
   const onPointerUp = () => {
     const d = drag.current; drag.current = null;
+    if (d?.mode === "erase") {
+      const b = eraseDraft; setEraseDraft(null);
+      const moved = b && b.w * zoom > 4 && b.h * zoom > 4;
+      if (!moved && d.hit >= 0) { patchFloor(activeFloor, (f) => ({ eraseBoxes: (f.eraseBoxes || []).filter((_, i) => i !== d.hit) })); return; }
+      if (moved)
+        patchFloor(activeFloor, (f) => ({ eraseBoxes: [...(f.eraseBoxes || []), { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.w), h: Math.round(b.h), src: "manual" }] }));
+      return;
+    }
     if (d?.mode === "new") {
       // Decide keep/discard from the live drag geometry so the selection can be set outside
       // the updater (updaters must stay pure).
@@ -874,6 +899,19 @@ export default function App() {
       g.fillText(`Scope markup${fRec?.name?.trim() ? ` — floor ${fRec.name.trim()}` : ""} — ${overlayLabel}`, PAD, Math.round(fs * 2.0));
       // plan + shapes
       g.drawImage(im, PAD, headerH, W0, H0);
+      // v7.11 (PA-2026-12-14-04) — Tier 1: paint out the plan's own size and length labels, each in
+      // the colour around it, so the image carries no dimension anywhere.
+      if (nd && (fRec?.eraseBoxes || []).length) {
+        const tc = document.createElement("canvas"); tc.width = W0; tc.height = H0;
+        const tg = tc.getContext("2d", { willReadFrequently: true });
+        tg.drawImage(im, 0, 0, W0, H0);
+        const px = tg.getImageData(0, 0, W0, H0).data;
+        for (const b of fRec.eraseBoxes) {
+          const [r, gg, bb] = ringColour(px, W0, H0, b);
+          g.fillStyle = `rgb(${r},${gg},${bb})`;
+          g.fillRect(PAD + b.x, headerH + b.y, b.w, b.h);
+        }
+      }
       g.save();
       g.translate(PAD, headerH);
       for (const s of fShapes) {
@@ -950,6 +988,21 @@ export default function App() {
 
       return await new Promise((res) => cv.toBlob(res, "image/png"));
     }
+  };
+  // v7.11 — find the plan's size and length labels by text recognition; replaces this floor's
+  // earlier OCR boxes and keeps any drawn by hand.
+  const runDimOcr = async () => {
+    if (!img || ocrBusy) return;
+    const fid = activeFloor;
+    setOcrBusy(true); setOcrMsg("Loading the text reader (first use downloads about 10 MB)…");
+    try {
+      const { findDimBoxes } = await import("./ocrDims.js");
+      const found = await findDimBoxes(img.src, { W: img.w, H: img.h, onProgress: setOcrMsg });
+      patchFloor(fid, (f) => ({ eraseBoxes: [...(f.eraseBoxes || []).filter((b) => b.src !== "ocr"), ...found] }));
+      setOcrMsg(`Found ${found.length} dimension label${found.length === 1 ? "" : "s"}. Check the red boxes on the plan: with the eraser box tool, click a box to remove it or drag to add one the reader missed.`);
+    } catch (err) {
+      setOcrMsg(`The text reader failed (${err?.message || err}). Draw the boxes by hand with the eraser box tool.`);
+    } finally { setOcrBusy(false); }
   };
   const downloadBlob = (blob, filename) => {
     const url = URL.createObjectURL(blob);
@@ -1540,7 +1593,8 @@ export default function App() {
                     </div>
                     <div style={{ ...st.row, gap: 8, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
                       <label style={tiny} title="Ceiling height (m)">CH
-                        <NumField style={st.chInput} value={r.ch ?? ""} onCommit={(v) => upd({ ch: v })} />m
+                        <NumField style={{ ...st.chInput, ...(parseFloat(r.ch) > 0 ? {} : { borderColor: "#c62828", background: "#fdecea" }) }} positive data-testid="room-ch"
+                          value={r.ch ?? ""} onCommit={(v) => upd({ ch: v })} />m
                       </label>
                       <label style={tiny} title="Plumbing isolation"><input type="checkbox" checked={!!r.plumbIso} onChange={(e) => upd({ plumbIso: e.target.checked })} />PL</label>
                       {/* v7.8 item 10(a) — a void room takes circuit board isolation, not per-fitting iso
@@ -1758,6 +1812,47 @@ export default function App() {
                         <input type="checkbox" checked={wallInsulationOn(sel)} disabled={!!sel.skirtingOnly}
                           onChange={(e) => { pushUndo(); const v = e.target.checked; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, insulationRemoval: v } : s)); }} /> Remove insulation from wall cavity
                       </label>
+                      {/* v7.11 (Jordan 11 Dec 2026, PA-2026-12-12-05) — a wall stripped on BOTH faces is one cavity:
+                          pair this line with the other face's line (drawn in the next room) so DC01 counts it once. */}
+                      {!sel.skirtingOnly && (() => {
+                        const roomName = (rid) => rooms.find((r) => r.id === rid)?.name || "no room";
+                        const fidOf = (x) => x.floorId ?? activeFloor;
+                        const others = shapes.filter((x) => x.cat === "wall_strip" && x.type === "line" && x.id !== sel.id && !x.skirtingOnly
+                          && fidOf(x) === fidOf(sel) && x.room !== sel.room);
+                        const partner = sel.bothFacesPair ? shapes.find((x) => x.id !== sel.id && x.bothFacesPair === sel.bothFacesPair) : null;
+                        const unpair = (a, pid) => pid ? a.map((x) => x.bothFacesPair === pid ? { ...x, bothFacesPair: undefined, cavityOwner: undefined } : x) : a;
+                        const setPartner = (v) => {
+                          pushUndo();
+                          setShapes((a) => {
+                            let next = unpair(a, sel.bothFacesPair);
+                            if (!v) return next;
+                            const other = next.find((x) => String(x.id) === v); if (!other) return next;
+                            next = unpair(next, other.bothFacesPair);
+                            const pid = `W${sel.id}-${other.id}`;
+                            return next.map((x) => x.id === sel.id ? { ...x, bothFacesPair: pid, cavityOwner: true }
+                              : x.id === other.id ? { ...x, bothFacesPair: pid, cavityOwner: false } : x);
+                          });
+                        };
+                        const setOwner = (ownerId) => { pushUndo(); setShapes((a) => a.map((x) => x.bothFacesPair && x.bothFacesPair === sel.bothFacesPair ? { ...x, cavityOwner: x.id === ownerId } : x)); };
+                        return (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }} data-testid="both-faces">
+                            <div style={st.row}>
+                              <span style={st.meta} title="The same wall stripped from the other room too: the open frame is one cavity, counted once">Other face stripped:</span>
+                              <select style={{ ...st.selectEl, flex: 1 }} value={partner ? String(partner.id) : ""} onChange={(e) => setPartner(e.target.value)} data-testid="both-faces-pair">
+                                <option value="">— not paired (one face) —</option>
+                                {others.map((x) => <option key={x.id} value={String(x.id)}>{roomName(x.room)}: {shapeLabel(x)}</option>)}
+                              </select>
+                            </div>
+                            {partner && (
+                              <div style={{ ...st.row, fontSize: 11.5, flexWrap: "wrap", gap: 8 }}>
+                                <span style={st.meta}>Count the cavity in:</span>
+                                <label><input type="radio" checked={!!sel.cavityOwner} onChange={() => setOwner(sel.id)} /> {roomName(sel.room)}</label>
+                                <label><input type="radio" checked={!!partner.cavityOwner} onChange={() => setOwner(partner.id)} /> {roomName(partner.room)}</label>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </>
                   )}
                   {INSULATION_CATS.has(sel.cat) && (
@@ -2131,6 +2226,27 @@ export default function App() {
           <label style={{ ...st.meta, display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }} title="Scope images without any dimension, length or area labels (Tier 1 client documents)">
             <input type="checkbox" checked={noDims} onChange={(e) => setNoDims(e.target.checked)} data-testid="no-dims" /> No dimensions (Tier 1)
           </label>
+          {/* v7.11 (Jordan 14 Dec 2026, PA-2026-12-14-04) — the plan's own size and length labels are painted out */}
+          {noDims && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingLeft: 18 }} data-testid="erase-panel">
+              <div style={st.row}>
+                <button style={{ ...btn(false), flex: 1 }} onClick={runDimOcr} disabled={!img || ocrBusy} data-testid="find-dims"
+                  title="Reads the plan image and boxes every size (2.91 m x 3.37 m) and wall length (2.82 m) so the export paints them out">
+                  {ocrBusy ? "Reading…" : "Find dimension labels"}
+                </button>
+                <button style={{ ...btn(tool === "erase"), flex: 1 }} onClick={() => setTool(tool === "erase" ? "select" : "erase")} disabled={!img} data-testid="erase-tool"
+                  title="Drag a box over any label to paint it out; click a box to remove it">
+                  Eraser box
+                </button>
+              </div>
+              <div style={{ ...st.meta, fontSize: 10.5 }}>
+                {eraseBoxes.length
+                  ? `${eraseBoxes.length} label box${eraseBoxes.length === 1 ? "" : "es"} on this floor (${eraseBoxes.filter((b) => b.src === "ocr").length} found, ${eraseBoxes.filter((b) => b.src !== "ocr").length} drawn), saved with the project.`
+                  : "No label boxes on this floor yet: the plan's own sizes will still show."}
+              </div>
+              {ocrMsg && <div style={{ ...st.meta, fontSize: 10.5 }}>{ocrMsg}</div>}
+            </div>
+          )}
           {/* v6.0 — one image per floor; exports the floor currently on screen */}
           <button style={btn(false)} onClick={fresh("exportScopeImage")}
             disabled={!img || !shapes.some((s) => (s.floorId ?? activeFloor) === activeFloor)}
@@ -2219,6 +2335,10 @@ export default function App() {
                   </g>
                 );
               })}
+              {(noDims || tool === "erase") && [...eraseBoxes, ...(eraseDraft ? [eraseDraft] : [])].map((b, i) => (
+                <rect key={`er-${i}`} x={b.x} y={b.y} width={b.w} height={b.h} fill="#ff1744" fillOpacity={0.18}
+                  stroke="#d50000" strokeWidth={1.5 / zoom} strokeDasharray={`${5 / zoom} ${3 / zoom}`} style={{ pointerEvents: "none" }} />
+              ))}
               {calLine && (
                 <g>
                   <line x1={calLine.x1} y1={calLine.y1} x2={calLine.x2} y2={calLine.y2} stroke="#2f6df6" strokeWidth={2.5 / zoom} strokeDasharray={`${8 / zoom} ${5 / zoom}`} />
