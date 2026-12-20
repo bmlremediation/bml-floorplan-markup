@@ -20,6 +20,7 @@ import iconFindThermal from "./assets/icon_finding_thermal.svg";
 import iconFindWater from "./assets/icon_finding_water_damage.svg";     // v7.11 (PA-2026-12-11-06)
 import iconFindMould from "./assets/icon_finding_mould_growth.svg";
 import { ringColour } from "./dimErase.js";                              // v7.11 (PA-2026-12-14-04)
+import { makeClaudeApi } from "./claudeApi.js";
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
          FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
          FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge } from "./quantities.js";
@@ -176,6 +177,12 @@ export default function App() {
   const latest = useRef({});   // v7.5 item 1 — this render's handlers (see fresh())
   const commitPendingEdits = () => flushSync(() => flushNumFields());
   const fresh = (name) => (...args) => { commitPendingEdits(); return latest.current[name](...args); };
+  // v7.12 — the page action Claude calls; a half-typed number box is committed first, as for the buttons.
+  useEffect(() => {
+    window.bmlClaude = makeClaudeApi({ version: APP_VERSION, getJob: () => { commitPendingEdits(); return latest.current.claudeJob; } });
+    return () => { delete window.bmlClaude; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const loadedRef = useRef(false); // suppress autosave during hydration
   // v7.9 item 16 — savedAt of the stored record this editor last loaded or wrote (null = none yet).
   // persistMeta refuses to write over a record whose savedAt has moved on (a direct store write).
@@ -854,9 +861,9 @@ export default function App() {
     const el = new Image();
     el.onload = () => res(el); el.onerror = rej; el.src = src;
   });
-  const renderScopeBlob = async (overlay, { noDims: nd = false } = {}) => {
-    const fid = activeFloor;
-    const fRec = activeFloorRec;
+  // v7.12 — fid and plan default to the floor on screen; the Claude export passes another floor's.
+  const renderScopeBlob = async (overlay, { noDims: nd = false, fid = activeFloor, plan = img } = {}) => {
+    const fRec = floors.find((f) => f.id === fid) || null;
     const allShapes = shapes.filter((s) => (s.floorId ?? fid) === fid);
     const allMarkers = markers.filter((m) => (m.floorId ?? fid) === fid);
     const isFinding = (m) => !!markerKindById(m.kind)?.finding;
@@ -873,10 +880,10 @@ export default function App() {
           .map((e) => ({ ...e, icon: markerKindById(e.kindId)?.icon }))
       : [];
     {
-      const im = await loadImageEl(img.src);
+      const im = await loadImageEl(plan.src);
       const iconEls = {};
       for (const k of ALL_MARKER_KINDS) if (fMarkers.some((m) => m.kind === k.id)) iconEls[k.id] = await loadImageEl(k.icon);
-      const W0 = img.w, H0 = img.h;
+      const W0 = plan.w, H0 = plan.h;
       const fs = Math.max(13, Math.round(W0 / 85));          // scale type to the plan, not the screen
       const PAD = Math.round(fs * 1.2);
       const headerH = Math.round(fs * 3.4);
@@ -1011,9 +1018,9 @@ export default function App() {
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   };
-  const scopeFileBase = () => {
+  const scopeFileBase = (fid = activeFloor) => {
     const jobNo = (jobName.match(/BMLJ\d+/i) || [])[0] || (jobName || "job").replace(/\s+/g, "_").slice(0, 40);
-    const floorLbl = (activeFloorRec?.name?.trim() || "Floor").replace(/[^\w-]+/g, "_");
+    const floorLbl = (floors.find((f) => f.id === fid)?.name?.trim() || "Floor").replace(/[^\w-]+/g, "_");
     return `${jobNo}_Scope_${floorLbl}`;
   };
   // The combined image alone (renamed *_ALL per the CO's convention).
@@ -1027,6 +1034,33 @@ export default function App() {
       downloadBlob(blob, `${scopeFileBase()}_ALL${noDims ? "_nodims" : ""}.png`);
     } catch { alert("Could not render the scope image."); }
   };
+  // v7.12 — the overlay list, shared by the button and the Claude export so the two sets cannot differ.
+  const scopeOverlays = (fid) => {
+    const fShapes = shapes.filter((s) => (s.floorId ?? fid) === fid);
+    const fMarkers = markers.filter((m) => (m.floorId ?? fid) === fid);
+    return [
+      ...LEFT_BAR_CATS.filter((c) => fShapes.some((s) => s.cat === c.id)).map((c) => ({ id: c.id, suffix: c.id })),
+      ...(fMarkers.some((m) => !markerKindById(m.kind)?.finding) ? [{ id: "equipment", suffix: "equipment" }] : []),
+      ...(fMarkers.some((m) => markerKindById(m.kind)?.finding) ? [{ id: "findings", suffix: "findings" }] : []),   // v7.8 item 3
+      { id: "ALL", suffix: "ALL" },
+    ];
+  };
+  const renderFloorForClaude = async (fid, { noDims: nd }) => {
+    const f = floors.find((x) => x.id === fid);
+    let plan = fid === activeFloor ? img : null;
+    if (!plan && f?.imgW) {
+      const blob = await getImageBlob(imageKeyFor(jobId, fid, FIRST_FLOOR_ID));
+      if (blob) plan = { src: await blobToDataURL(blob), w: f.imgW, h: f.imgH };
+    }
+    if (!plan) throw new Error(`floor "${f?.name || fid}" has no plan image loaded`);
+    const out = [];
+    for (const ov of scopeOverlays(fid)) {
+      const blob = await renderScopeBlob(ov.id, { noDims: nd, fid, plan });
+      if (!blob) throw new Error(`could not render ${ov.suffix} on floor "${f?.name || fid}"`);
+      out.push({ name: `${scopeFileBase(fid)}_${ov.suffix}${nd ? "_nodims" : ""}.png`, overlay: ov.suffix, blob });
+    }
+    return out;
+  };
   // v7.0 item 2 — one image per overlay actually used on this floor, PLUS the combined.
   // Sequential with a small gap: browsers throttle a burst of programmatic downloads.
   const exportScopeImagesPerOverlay = async () => {
@@ -1035,12 +1069,7 @@ export default function App() {
     const fShapes = shapes.filter((s) => (s.floorId ?? fid) === fid);
     const fMarkers = markers.filter((m) => (m.floorId ?? fid) === fid);
     if (!fShapes.length && !fMarkers.length) { alert("Nothing is marked up on this floor yet."); return; }
-    const overlays = [
-      ...LEFT_BAR_CATS.filter((c) => fShapes.some((s) => s.cat === c.id)).map((c) => ({ id: c.id, suffix: c.id })),
-      ...(fMarkers.some((m) => !markerKindById(m.kind)?.finding) ? [{ id: "equipment", suffix: "equipment" }] : []),
-      ...(fMarkers.some((m) => markerKindById(m.kind)?.finding) ? [{ id: "findings", suffix: "findings" }] : []),   // v7.8 item 3
-      { id: "ALL", suffix: "ALL" },
-    ];
+    const overlays = scopeOverlays(fid);
     try {
       for (const ov of overlays) {
         const blob = await renderScopeBlob(ov.id, { noDims });
@@ -1051,9 +1080,10 @@ export default function App() {
     } catch { alert("Could not render one of the scope images."); }
   };
 
+  const quantitiesText = () => JSON.stringify(buildExport(), null, 2);
   const exportQuantities = () => {
     const filename = `${(jobName || "job").replace(/\s+/g, "_")}_markup_quantities.json`;
-    const text = JSON.stringify(buildExport(), null, 2);
+    const text = quantitiesText();
     downloadFile(filename, text);
     setCopyMsg("");
     setExportModal({
@@ -1063,8 +1093,7 @@ export default function App() {
     });
   };
 
-  const exportProject = () => {
-    const filename = `${(jobName || "job").replace(/\s+/g, "_")}_markup_PROJECT.json`;
+  const projectText = () => {
     const data = {
       // v7 adds markers[] (equipment), floorCov on floor-strip shapes, zone on containment
       // lines, elecFittings/plumbFixtures on rooms, and the reshaped property block.
@@ -1077,7 +1106,11 @@ export default function App() {
       jobName, rooms, shapes, markers, property, floors, activeFloor,
       calLine: floors[0]?.calLine ?? null, scale: floors[0]?.scale ?? null,
     };
-    const text = JSON.stringify(data);
+    return JSON.stringify(data);
+  };
+  const exportProject = () => {
+    const filename = `${(jobName || "job").replace(/\s+/g, "_")}_markup_PROJECT.json`;
+    const text = projectText();
     downloadFile(filename, text);
     setCopyMsg("");
     setExportModal({
@@ -1384,6 +1417,10 @@ export default function App() {
   // runs the version of that handler from the render that already holds the committed values —
   // calling the old closure after the flush would read the pre-commit state and race the debounce.
   latest.current = { exportQuantities, exportProject, exportScopeImage, exportScopeImagesPerOverlay, switchFloor, persistMeta };
+  latest.current.claudeJob = view === "editor" && !busy && loadedRef.current ? {
+    id: jobId, projectText, quantitiesText, renderFloor: renderFloorForClaude,
+    floors: floors.map((f) => ({ id: f.id, name: f.name || "", hasMarkup: shapes.some((s) => (s.floorId ?? f.id) === f.id) || markers.some((m) => (m.floorId ?? f.id) === f.id) })),
+  } : null;
 
   // ================= HOME (job list) =================
   if (view === "home") {
