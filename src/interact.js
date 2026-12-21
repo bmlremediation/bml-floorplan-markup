@@ -6,6 +6,9 @@
 // BEFORE the turn, so its width, length and area read the same at any angle. A rect that was never
 // turned has no `rot` key at all.
 //
+// v8.0 — an area can also be drawn point by point: {type: "poly", pts: [{x, y}, ...]}, a closed
+// many-sided shape whose last point joins back to its first. Its outline may never cross itself.
+//
 // A gesture is one press-drag-release. begin*() returns it, updateGesture() is called on every
 // pointer move and endGesture() on release. Each returns the WHOLE next state computed from the
 // arrays held at the press (`g.base`), never from the previous move, so a dropped or repeated move
@@ -29,7 +32,32 @@ export const onlyMarkerId = (sel) => (sel.length === 1 && sel[0][0] === "m" ? Nu
 
 // ---------- geometry ----------
 export const rotOf = (s) => (s.type === "rect" && Number.isFinite(s.rot) ? s.rot : 0);
-export const centerOf = (s) => s.type === "rect" ? { x: s.x + s.w / 2, y: s.y + s.h / 2 } : { x: (s.x1 + s.x2) / 2, y: (s.y1 + s.y2) / 2 };
+const ptsBox = (pts) => { const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y); return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }; };
+export const centerOf = (s) => {
+  if (s.type === "poly") { const b = ptsBox(s.pts); return { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 }; }
+  return s.type === "rect" ? { x: s.x + s.w / 2, y: s.y + s.h / 2 } : { x: (s.x1 + s.x2) / 2, y: (s.y1 + s.y2) / 2 };
+};
+export const polyArea = (pts) => Math.abs(pts.reduce((a, p, i) => { const q = pts[(i + 1) % pts.length]; return a + p.x * q.y - q.x * p.y; }, 0)) / 2;
+export const inPoly = (pts, p) => { let c = false; for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; if ((a.y > p.y) !== (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)) c = !c; } return c; };
+// where a shape's label sits: the middle of a rect or line; for a many-sided shape the centre of its
+// AREA, which stays inside it far more often than the middle of the box around it
+export const labelPoint = (s) => {
+  if (s.type !== "poly") return centerOf(s);
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0; i < s.pts.length; i++) { const p = s.pts[i], q = s.pts[(i + 1) % s.pts.length], k = p.x * q.y - q.x * p.y; a += k; cx += (p.x + q.x) * k; cy += (p.y + q.y) * k; }
+  return a ? { x: cx / (3 * a), y: cy / (3 * a) } : centerOf(s);
+};
+// does a run of points cross itself? `closed` adds the edge from the last point back to the first
+export const chainCrosses = (pts, closed) => {
+  const n = pts.length, m = closed ? n : n - 1;
+  const o = (a, b, c) => Math.sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+  for (let i = 0; i < m; i++) for (let j = i + 1; j < m; j++) {
+    if (j === i + 1 || (closed && i === 0 && j === m - 1)) continue;   // neighbours share a point
+    const a = pts[i], b = pts[(i + 1) % n], c = pts[j], d = pts[(j + 1) % n];
+    if (o(a, b, c) * o(a, b, d) < 0 && o(c, d, a) * o(c, d, b) < 0) return true;
+  }
+  return false;
+};
 const turn = (p, c, deg) => {
   if (!deg) return p;
   const a = deg * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a), dx = p.x - c.x, dy = p.y - c.y;
@@ -43,6 +71,7 @@ export const cornersOf = (s) => [[s.x, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y +
 const boxOf = (s) => ({ x0: s.x, y0: s.y, x1: s.x + s.w, y1: s.y + s.h });
 // the upright box that encloses the shape as drawn (marquee, move-snapping)
 export const boundsOf = (s) => {
+  if (s.type === "poly") return ptsBox(s.pts);
   if (s.type !== "rect") return { x0: Math.min(s.x1, s.x2), y0: Math.min(s.y1, s.y2), x1: Math.max(s.x1, s.x2), y1: Math.max(s.y1, s.y2) };
   if (!rotOf(s)) return boxOf(s);
   const c = cornersOf(s), xs = c.map((p) => p.x), ys = c.map((p) => p.y);
@@ -54,7 +83,7 @@ export const withRot = (s, deg) => {
   const { rot: _rot, ...rest } = s;
   return r ? { ...rest, rot: r } : rest;
 };
-export const moveShape = (s, dx, dy) => s.type === "rect"
+export const moveShape = (s, dx, dy) => s.type === "poly" ? { ...s, pts: s.pts.map((p) => ({ x: p.x + dx, y: p.y + dy })) } : s.type === "rect"
   ? { ...s, x: s.x + dx, y: s.y + dy }
   : { ...s, x1: s.x1 + dx, y1: s.y1 + dy, x2: s.x2 + dx, y2: s.y2 + dy };
 const rectFrom = (s, ax, ay, bx, by) => ({ ...s, x: Math.min(ax, bx), y: Math.min(ay, by), w: Math.abs(bx - ax), h: Math.abs(by - ay) });
@@ -67,6 +96,7 @@ export const distToSeg = (p, s) => {
 };
 export const hitShape = (s, p, zoom) => {
   const t = 6 / zoom;
+  if (s.type === "poly") return inPoly(s.pts, p) || s.pts.some((a, i) => { const b = s.pts[(i + 1) % s.pts.length]; return distToSeg(p, { x1: a.x, y1: a.y, x2: b.x, y2: b.y }) < t; });
   if (s.type === "rect") { const q = toLocal(s, p); return q.x >= s.x - t && q.x <= s.x + s.w + t && q.y >= s.y - t && q.y <= s.y + s.h + t; }
   return distToSeg(p, s) < t + 4 / zoom;
 };
@@ -90,8 +120,12 @@ export const HANDLE_CURSOR = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-r
 // the resize arrow that matches the way a handle faces once the rect is turned
 const HANDLE_DEG = { e: 0, se: 45, s: 90, sw: 135, w: 180, nw: 225, n: 270, ne: 315 };
 const AXIS_CURSOR = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"];
-export const handleCursor = (h, rot = 0) => (h in HANDLE_DEG ? AXIS_CURSOR[((Math.round((HANDLE_DEG[h] + rot) / 45) % 4) + 4) % 4] : HANDLE_CURSOR[h]);
+export const handleCursor = (h, rot = 0) => (h in HANDLE_DEG ? AXIS_CURSOR[((Math.round((HANDLE_DEG[h] + rot) / 45) % 4) + 4) % 4] : HANDLE_CURSOR[h] || "crosshair");
 export const handlesOf = (s, zoom = 1) => {
+  if (s.type === "poly") {   // one handle per point ("v0", "v1", ...), and the rotate handle above the shape
+    const b = ptsBox(s.pts), cx = (b.x0 + b.x1) / 2;
+    return [...s.pts.map((p, i) => ({ id: `v${i}`, x: p.x, y: p.y })), { id: "rot", x: cx, y: b.y0 - ROT_HANDLE_PX / zoom, sx: cx, sy: b.y0 }];
+  }
   if (s.type !== "rect") return [{ id: "p1", x: s.x1, y: s.y1 }, { id: "p2", x: s.x2, y: s.y2 }];
   const { x0, y0, x1, y1 } = boxOf(s), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   const at = { nw: [x0, y0], n: [cx, y0], ne: [x1, y0], e: [x1, cy], se: [x1, y1], s: [cx, y1], sw: [x0, y1], w: [x0, cy] };
@@ -104,7 +138,7 @@ export const handlesOf = (s, zoom = 1) => {
 export const hitHandle = (s, p, zoom) => {
   const t = HANDLE_PX / zoom;
   // rotate, then corners, then edges: on a small rect the corners win over an edge handle
-  const rank = (h) => (h.id === "rot" ? 0 : h.id.length === 2 ? 1 : 2);
+  const rank = (h) => (h.id === "rot" ? 0 : h.id.length === 2 || h.id[0] === "v" ? 1 : 2);
   const hs = handlesOf(s, zoom).sort((a, b) => rank(a) - rank(b));
   return hs.find((h) => Math.hypot(p.x - h.x, p.y - h.y) <= t)?.id ?? null;
 };
@@ -120,7 +154,8 @@ export function hitAll(env, pt) {
     if (env.liveMarker(m) && Math.hypot(pt.x - m.x, pt.y - m.y) < env.markerRadius(m) + 4 / env.zoom) out.push(mKey(m.id));
   const live = env.shapes.map((s, i) => ({ s, i })).filter(({ s }) => env.liveShape(s) && hitShape(s, pt, env.zoom));
   const lines = live.filter(({ s }) => s.type === "line").sort((a, b) => b.i - a.i);
-  const rects = live.filter(({ s }) => s.type === "rect").sort((a, b) => (a.s.w * a.s.h - b.s.w * b.s.h) || (b.i - a.i));
+  const areaOf = (s) => (s.type === "poly" ? polyArea(s.pts) : s.w * s.h);
+  const rects = live.filter(({ s }) => s.type !== "line").sort((a, b) => (areaOf(a.s) - areaOf(b.s)) || (b.i - a.i));
   return [...out, ...lines.map(({ s }) => sKey(s.id)), ...rects.map(({ s }) => sKey(s.id))];
 }
 
@@ -133,6 +168,7 @@ export function snapTargets(shapes) {
   for (const s of shapes) {
     const b = boundsOf(s); xs.push(b.x0, b.x1); ys.push(b.y0, b.y1);
     if (s.type === "rect") pts.push(...cornersOf(s));
+    else if (s.type === "poly") pts.push(...s.pts);
     else pts.push({ x: s.x1, y: s.y1 }, { x: s.x2, y: s.y2 });
   }
   return { xs, ys, pts };
@@ -263,6 +299,11 @@ export function updateGesture(g, env, pt, mods = {}) {
         else if (t && p.x === fixed.x) p = snapPt(p, t, tol, guides, { x: false });
       } else if (t) p = snapPt(pt, t, tol, guides);
       next = g.type === "resize" && g.handle === "p1" ? { ...o, x1: p.x, y1: p.y } : { ...o, x2: p.x, y2: p.y };
+    } else if (o.type === "poly") {
+      // dragging one point; a position that would make the outline cross itself is not taken
+      const i = Number(g.handle.slice(1)), p = t ? snapPt(pt, t, tol, guides) : pt;
+      const pts = o.pts.map((q, k) => (k === i ? { x: p.x, y: p.y } : q));
+      next = chainCrosses(pts, true) ? (g.last || o) : { ...o, pts };
     } else if (g.type === "draw") {
       let p = t ? snapPt(pt, t, tol, guides) : pt;
       if (mods.shift) { const d = Math.max(Math.abs(pt.x - g.start.x), Math.abs(pt.y - g.start.y)); p = { x: g.start.x + (pt.x < g.start.x ? -d : d), y: g.start.y + (pt.y < g.start.y ? -d : d) }; guides.length = 0; }
@@ -278,6 +319,13 @@ export function updateGesture(g, env, pt, mods = {}) {
   if (g.type === "rotate") {
     const o = g.orig, c = centerOf(o);
     if (Math.hypot(pt.x - g.start.x, pt.y - g.start.y) * env.zoom < DRAG_PX && !g.last) return { g, ...state(g) };
+    if (o.type === "poly") {   // a many-sided shape has no angle of its own: its points are turned about its centre
+      let d = (Math.atan2(pt.y - c.y, pt.x - c.x) - Math.atan2(g.start.y - c.y, g.start.x - c.x)) * 180 / Math.PI;
+      if (mods.shift) d = Math.round(d / ROT_STEP) * ROT_STEP;
+      const next = { ...o, pts: o.pts.map((p) => turn(p, c, d)) };
+      g = { ...g, last: next };
+      return { g, ...state(g, { shapes: g.base.shapes.map((s) => s.id === g.id ? next : s) }) };
+    }
     let deg = Math.atan2(pt.y - c.y, pt.x - c.x) * 180 / Math.PI + 90;   // the handle points up at 0
     if (mods.shift) deg = Math.round(deg / ROT_STEP) * ROT_STEP;
     else if (!mods.alt) {
@@ -307,6 +355,43 @@ export function updateGesture(g, env, pt, mods = {}) {
   }
   return { g, ...state(g) };
 }
+
+// ---------- drawing point by point (v8.0) ----------
+// Not a press-drag-release: each click places a point and the outline follows the pointer between
+// clicks. A click on the first point (or a second click on the last one) joins the outline back to
+// the start and the shape is done. A point that would make the outline cross itself is refused.
+// A draft is { shape, at, closing, ok, guides }: `at` is where the next point would land.
+export const POLY_CLOSE_PX = 10;   // screen px around the first point that means "close the shape"
+const draftTargets = (env, pts) => { const t = snapTargets(env.shapes.filter(env.liveShape)); for (const p of pts) { t.xs.push(p.x); t.ys.push(p.y); } return t; };
+export function polyBegin(env, shape, pt, mods = {}) {
+  const guides = [];
+  const p = mods.alt ? pt : snapPt(pt, snapTargets(env.shapes.filter(env.liveShape)), SNAP_PX / env.zoom, guides);
+  return { shape: { ...shape, type: "poly", pts: [{ x: p.x, y: p.y }] }, at: p, closing: false, ok: true, guides: [] };
+}
+export function polyHover(d, env, pt, mods = {}) {
+  const pts = d.shape.pts, first = pts[0], last = pts[pts.length - 1], guides = [];
+  if (pts.length >= 3 && Math.hypot(pt.x - first.x, pt.y - first.y) * env.zoom <= POLY_CLOSE_PX)
+    return { ...d, at: first, closing: true, ok: !chainCrosses(pts, true), guides };
+  let p = pt;
+  if (mods.shift) p = constrainAngle(last, pt);
+  else if (!mods.alt) p = snapPt(pt, draftTargets(env, pts), SNAP_PX / env.zoom, guides);   // own points too: square corners line up
+  return { ...d, at: { x: p.x, y: p.y }, closing: false, ok: !chainCrosses([...pts, p], false), guides };
+}
+// -> { draft } to carry on, or { done: shape } when the click closed it
+export function polyClick(d, env, pt, mods = {}) {
+  const h = polyHover(d, env, pt, mods), pts = d.shape.pts, last = pts[pts.length - 1];
+  if (h.closing) return h.ok ? { done: d.shape } : { draft: h };
+  if (Math.hypot(h.at.x - last.x, h.at.y - last.y) * env.zoom < DRAG_PX) {   // a second click on the last point
+    const shape = polyFinish(d);
+    return shape ? { done: shape } : { draft: h };
+  }
+  if (!h.ok) return { draft: h };
+  return { draft: { ...h, shape: { ...d.shape, pts: [...pts, h.at] } } };
+}
+// Enter: close it as it stands, if it is a shape yet
+export const polyFinish = (d) => (d.shape.pts.length >= 3 && !chainCrosses(d.shape.pts, true) && polyArea(d.shape.pts) > 0 ? d.shape : null);
+// Backspace: take the last point back; null once there is nothing left
+export const polyBack = (d) => (d.shape.pts.length > 1 ? { ...d, shape: { ...d.shape, pts: d.shape.pts.slice(0, -1) }, closing: false } : null);
 
 // keep(shape) decides whether a drawn shape is real or an accidental click (quantities.keepDrawnShape).
 // `changed` says whether the gesture altered shapes or markers; `undo` is the snapshot to push if so.
@@ -381,7 +466,7 @@ export function parseClip(text) {
   if (typeof text !== "string" || !text.startsWith(CLIP_PREFIX)) return null;
   try {
     const d = JSON.parse(text.slice(CLIP_PREFIX.length));
-    const okShape = (s) => s && ((s.type === "rect" && [s.x, s.y, s.w, s.h].every(Number.isFinite) && (s.rot == null || Number.isFinite(s.rot))) || (s.type === "line" && [s.x1, s.y1, s.x2, s.y2].every(Number.isFinite))) && typeof s.cat === "string";
+    const okShape = (s) => s && ((s.type === "rect" && [s.x, s.y, s.w, s.h].every(Number.isFinite) && (s.rot == null || Number.isFinite(s.rot))) || (s.type === "line" && [s.x1, s.y1, s.x2, s.y2].every(Number.isFinite)) || (s.type === "poly" && Array.isArray(s.pts) && s.pts.length >= 3 && s.pts.every((q) => q && Number.isFinite(q.x) && Number.isFinite(q.y)))) && typeof s.cat === "string";
     const okMarker = (m) => m && typeof m.kind === "string" && Number.isFinite(m.x) && Number.isFinite(m.y);
     return { shapes: (d.shapes || []).filter(okShape), markers: (d.markers || []).filter(okMarker) };
   } catch { return null; }

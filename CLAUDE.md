@@ -73,9 +73,15 @@ behaviour there, with a test, not in the handlers.
   that was never turned has no `rot` key. Nothing else is new: no grouping, no other shape fields.
   Any code that reads a rect's POSITION (hit-testing, drawing, netting) must go through
   `I.toLocal` / `I.cornersOf` / `I.boundsOf`, or `uprightRects` / `polyUnion` in `quantities.js`.
+- **An area may also be a many-sided shape: `{type: "poly", pts: [{x, y}, ...]}`**, drawn point by
+  point (canvas toolbar, `areaMode`), closed, concave allowed, never self-crossing
+  (`I.chainCrosses`). It has no `x, y, w, h`. Code that needs a size asks `areaPxOf` / `perimPxOf` /
+  `sidesPxOf` / `isArea` in `quantities.js`, never `s.w * s.h`; an export row for one carries
+  `sides` and its `w` / `l` are the box it fits in. Control test: the same area drawn as a rect and
+  as a 4-point shape gives the same numbers everywhere (`tests/v80_poly.test.mjs`).
 - Netting with turned rects (`unionAreaPx`, `unionPerimeterPx`): no rect turned = the same code path
   and numbers as before v8.0; a group all at one angle (give or take quarter turns) is turned back
-  upright and netted exactly, snapping included; mixed angles are netted from the real outlines
+  upright and netted exactly, snapping included; mixed angles, and any group holding a many-sided shape, are netted from the real outlines
   (`polyUnion`). Turning snaps to square and to other shapes' angles so a wing ends up at ONE angle.
   Tests: `tests/v80_rotate.test.mjs`.
 - The selection is one array of keys, `s:<shape id>` / `m:<marker id>`; `selId` / `selMarkerId` are
@@ -84,7 +90,8 @@ behaviour there, with a test, not in the handlers.
   `drawLock` in `App.jsx` (a double-clicked tool stays on until Esc; otherwise one shape, then Select).
 - Hooks for an agent driving the page: `data-testid="canvas-toolbar"`, `tool-select`, `tool-pan`,
   `undo`, `redo`, `selection-overlay`, `multi-selection`; `data-tool` on `canvas-wrap`;
-  `data-cat` / `data-marker` on the tool chips; `data-handle` on resize handles.
+  `data-cat` / `data-marker` on the tool chips; `data-handle` on resize handles; `mode-rect` /
+  `mode-poly` for how areas are drawn; `poly-draft` while points are being placed.
 
 ## Browser-test harness (established pattern)
 

@@ -23,7 +23,7 @@ import { ringColour } from "./dimErase.js";                              // v7.1
 import { makeClaudeApi } from "./claudeApi.js";
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
          FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
-         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge } from "./quantities.js";
+         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge, isArea } from "./quantities.js";
 import { toolForKey, isTypingTarget, buildChangeRequest } from "./appTools.js";
 import * as I from "./interact.js";
 
@@ -186,6 +186,8 @@ export default function App() {
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [panning, setPanning] = useState(false);
   const [drawLock, setDrawLock] = useState(false);   // double-click a tool: keep drawing until Esc
+  const [areaMode, setAreaMode] = useState("rect");  // v8.0 — how an area is drawn: "rect" (drag a box) or "poly" (point by point)
+  const [polyDraft, setPolyDraft] = useState(null);  // the many-sided shape being placed, between clicks
   const idRef = useRef(1);
   const nid = () => idRef.current++;
   const saveTimer = useRef(null);
@@ -418,7 +420,7 @@ export default function App() {
           const f = w / pr.w;
           const aspectOk = Math.abs(h / w - pr.h / pr.w) < 0.02;
           if (f !== 1) {
-            setShapes((prev) => prev.map((s) => (s.floorId ?? fid) !== fid ? s : (s.type === "rect"
+            setShapes((prev) => prev.map((s) => (s.floorId ?? fid) !== fid ? s : s.type === "poly" ? { ...s, pts: s.pts.map((q) => ({ x: q.x * f, y: q.y * f })) } : (s.type === "rect"
               ? { ...s, x: s.x * f, y: s.y * f, w: s.w * f, h: s.h * f }
               : { ...s, x1: s.x1 * f, y1: s.y1 * f, x2: s.x2 * f, y2: s.y2 * f })));
             patchFloor(fid, (fl) => ({
@@ -539,6 +541,11 @@ export default function App() {
     if (e.button !== 0) return;
     const pt = toImg(e), mods = modsOf(e);
     if (tool === "select") { startGesture(I.beginSelect(env(), pt, mods), pt); return; }
+    if (tool === "draw" && polyDraft) {   // v8.0 — the next point of a many-sided shape, or the click that closes it
+      const r = I.polyClick(polyDraft, env(), pt, mods);
+      if (r.done) finishPoly(r.done); else setPolyDraft(r.draft);
+      return;
+    }
     if (tool === "draw") {
       const cat = catById(activeCat);
       // v6.0 item 4 — a roof-void shape binds to a ROOF VOID room, resolved by void_type and
@@ -560,6 +567,11 @@ export default function App() {
             ...(cat.id === "wall_strip" ? { hgt: wallHgt, cornice: wallCornice, skirting: wallSkirting, skirtingOnly: wallSkirtingOnly,
                                            insulationRemoval: wallInsulation && !wallSkirtingOnly } : {}),
             ...(cat.id === "containment" ? { containMethod } : {}) };   // v7.8 item 6
+      if (cat.kind === "fill" && areaMode === "poly") {
+        const { x: _x, y: _y, w: _w, h: _h, ...base } = s;
+        setPolyDraft(I.polyBegin(env(), base, pt, mods));
+        return;
+      }
       startGesture(I.beginDraw(env(), s, pt, mods), pt);
       return;
     }
@@ -600,6 +612,7 @@ export default function App() {
       return;
     }
     if (!d) {
+      if (polyDraft) { setPolyDraft(I.polyHover(polyDraft, env(), toImg(e), modsOf(e))); return; }
       if (tool === "select" && e.pointerType !== "touch") { const c = I.hoverCursor(env(), toImg(e)); if (c !== hover) setHover(c); }
       return;
     }
@@ -681,6 +694,7 @@ export default function App() {
   }, [view]);
 
   // ---------- editing commands (keyboard, toolbar and side panel all call these) ----------
+  const ptsAttr = (pts) => pts.map((q) => `${q.x},${q.y}`).join(" ");
   const turnAttr = (s) => { const r = I.rotOf(s); if (!r) return undefined; const c = I.centerOf(s); return `rotate(${r} ${c.x} ${c.y})`; };
   const selShapeIds = () => new Set(I.idsOf(selection, "s")), selMarkerIds = () => new Set(I.idsOf(selection, "m"));
   const applySnapshot = (snap) => {
@@ -690,6 +704,17 @@ export default function App() {
   };
   const undo = () => { const u = I.histUndo(history, { shapes, markers, rooms }); if (u) { setHistory(u.history); applySnapshot(u.restore); } };
   const redo = () => { const u = I.histRedo(history, { shapes, markers, rooms }); if (u) { setHistory(u.history); applySnapshot(u.restore); } };
+  // a half-placed shape does not survive a change of tool, category, floor or view
+  useEffect(() => { setPolyDraft(null); }, [tool, activeCat, activeFloor, areaMode, view]);
+  // v8.0 — a many-sided shape is done: one undo step, selected, and back to Select unless the tool is locked on
+  const finishPoly = (shape) => {
+    setPolyDraft(null);
+    if (!shape || !keepDrawnShape(shape, zoom)) return;
+    setHistory((h) => I.histPush(h, { shapes, markers }));
+    setShapes((a) => [...a, shape]);
+    setSelection([I.sKey(shape.id)]);
+    if (!drawLock) setTool("select");
+  };
   const deleteSelection = () => {
     if (!selection.length) return;
     const ss = selShapeIds(), ms = selMarkerIds();
@@ -729,6 +754,12 @@ export default function App() {
     if (e.code === "Space") {   // hold to pan; a focused button must not be "clicked" by it
       spaceDown.current = true; setSpaceHeld(true); e.preventDefault();
       if (e.target?.tagName === "BUTTON") e.target.blur();
+      return;
+    }
+    if (polyDraft) {   // v8.0 — while placing points: Esc drops the shape, Enter closes it, Backspace / Ctrl+Z takes the last point back
+      if (e.key === "Escape") { setPolyDraft(null); return; }
+      if (e.key === "Enter") { e.preventDefault(); const sh = I.polyFinish(polyDraft); if (sh) finishPoly(sh); return; }
+      if (e.key === "Backspace" || e.key === "Delete" || (ctrl && k === "z")) { e.preventDefault(); setPolyDraft(I.polyBack(polyDraft)); return; }
       return;
     }
     if (e.key === "Escape") {
@@ -983,6 +1014,10 @@ export default function App() {
           g.strokeStyle = c.color; g.lineWidth = Math.max(1.5, fs / 9); g.setLineDash([]);
           g.strokeRect(s.x, s.y, s.w, s.h);
           if (turned) g.restore();
+        } else if (s.type === "poly") {   // v8.0
+          g.beginPath(); s.pts.forEach((q, i) => (i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y))); g.closePath();
+          g.fillStyle = hexToRgba(c.color, FILL_OPACITY); g.fill();
+          g.strokeStyle = c.color; g.lineWidth = Math.max(1.5, fs / 9); g.setLineDash([]); g.lineJoin = "miter"; g.stroke();
         } else {
           g.strokeStyle = c.color; g.lineWidth = Math.max(3, fs / 4); g.lineCap = "round";
           // v7.8 item 6 — a tape seal draws dotted, so it reads apart from a zip wall
@@ -1317,7 +1352,7 @@ export default function App() {
     const rMk = markers.filter((m) => m.room === id);   // equipment markers go with the room
     let msg = `Delete room "${r.name || "(unnamed)"}"?`;
     if (rs.length || rMk.length) {
-      const area = rs.reduce((a, s) => a + (s.type === "rect" ? (qtyOf(s) || 0) : 0), 0);
+      const area = rs.reduce((a, s) => a + (isArea(s) ? (qtyOf(s) || 0) : 0), 0);
       const lines = rs.filter((s) => s.type === "line").length;
       const parts = [];
       if (rs.length) parts.push(`${rs.length} shape${rs.length === 1 ? "" : "s"}`);
@@ -1370,7 +1405,7 @@ export default function App() {
     <>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Condition 2 (blue):</strong> C2 zone total = gross floor + ceiling + walls of the drawn zone. Do NOT try to exclude strip-out areas from the zone — stripped surfaces are subtracted automatically (the app nets them out of the exported C2 figure; the pricing engine asserts that netted figure, prices strip areas at strip rates and only the REMAINDER at decon rates). Drawing around strip areas double-nets and under-prices the decon. Part-room zones are fine.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Spot cuts:</strong> draw the ACTUAL cutout area (incl. your strip-past-contamination allowance) — quantities price what you draw.</div>
-      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize, drag the round handle to turn a shape. Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
+      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize, drag the round handle to turn a shape. To draw a many-sided area, pick the point-by-point button on the canvas toolbar, click each corner, and click the first point again to close it (Enter also closes, Backspace takes a point back). Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floor strip:</strong> every floor-strip shape needs its floor covering selected — the strip rate depends on it and the export hard-errors without it.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Equipment:</strong> place icon markers on the plan (section 3), tagged to the active room — counts export per room. Drymatic markers also need heat mats m². Days are entered once, in Property scope.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floors:</strong> each floor has its OWN plan image and calibration. Labels are yours — the app never names a floor. Roof-void shapes bind to a roof void room; a ceiling void between storeys is scoped with strip-ceiling + its insulation option.</div>
@@ -2004,7 +2039,7 @@ export default function App() {
                     );
                   })()}
                   {/* v7.9 item 15b — a contingent strip on a wall is full height (long side x room CH) */}
-                  {sel.cat === "contingent" && sel.type === "rect" && (
+                  {sel.cat === "contingent" && isArea(sel) && (
                     <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5 }}>
                       <input type="checkbox" data-testid="cont-on-wall" checked={!!sel.onWall}
                         onChange={(e) => { pushUndo(); const v = e.target.checked; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, onWall: v } : s)); }} /> On wall (full height)
@@ -2403,6 +2438,9 @@ export default function App() {
                       <rect x={s.x} y={s.y} width={s.w} height={s.h} transform={turnAttr(s)}
                         fill={c.color} fillOpacity={FILL_OPACITY}
                         stroke={c.color} strokeWidth={(isSel ? 2.5 : 1.2) / zoom} />
+                    ) : s.type === "poly" ? (
+                      <polygon points={ptsAttr(s.pts)} fill={c.color} fillOpacity={FILL_OPACITY}
+                        stroke={c.color} strokeWidth={(isSel ? 2.5 : 1.2) / zoom} />
                     ) : (
                       <line x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2}
                         stroke={c.color} strokeWidth={(isSel ? 5 : 3.5) / zoom} strokeLinecap="round"
@@ -2414,8 +2452,8 @@ export default function App() {
                         strokeDasharray={`${4 / zoom} ${3 / zoom}`} style={{ pointerEvents: "none" }} />
                     )}
                     {scale && (
-                      <text x={s.type === "rect" ? s.x + s.w / 2 : (s.x1 + s.x2) / 2}
-                        y={s.type === "rect" ? s.y + s.h / 2 : (s.y1 + s.y2) / 2 - 5 / zoom}
+                      <text x={I.labelPoint(s).x}
+                        y={I.labelPoint(s).y - (s.type === "line" ? 5 / zoom : 0)}
                         fontSize={labelFs} textAnchor="middle" fill="#111" stroke="#fff" strokeWidth={2.5 / zoom} paintOrder="stroke"
                         style={{ pointerEvents: "none", fontFamily: "ui-monospace, monospace" }}>
                         {shapeLabel(s)}
@@ -2466,6 +2504,7 @@ export default function App() {
               <g style={{ pointerEvents: "none" }} data-testid="selection-overlay">
                 {shapes.filter((s) => selection.includes(I.sKey(s.id)) && liveShape(s)).map((s) => s.type === "rect"
                   ? <rect key={`so-${s.id}`} x={s.x} y={s.y} width={s.w} height={s.h} transform={turnAttr(s)} fill="none" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                  : s.type === "poly" ? <polygon key={`so-${s.id}`} points={ptsAttr(s.pts)} fill="none" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
                   : <line key={`so-${s.id}`} x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2} stroke="#2f6df6" strokeWidth={1.5 / zoom} />)}
                 {sel && liveShape(sel) && I.handlesOf(sel, zoom).map((h) => h.id === "rot"
                   ? <g key={h.id}>
@@ -2475,7 +2514,16 @@ export default function App() {
                   : sel.type === "rect"
                   ? <rect key={h.id} transform={I.rotOf(sel) ? `rotate(${I.rotOf(sel)} ${h.x} ${h.y})` : undefined} data-handle={h.id} x={h.x - 4 / zoom} y={h.y - 4 / zoom} width={8 / zoom} height={8 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
                   : <circle key={h.id} data-handle={h.id} cx={h.x} cy={h.y} r={5 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />)}
-                {guides.map((gd, i) => "x" in gd
+                {polyDraft && (() => {   // v8.0 — the outline so far, the edge to the pointer, and the first point to click to close
+                  const dp = polyDraft.shape.pts, col = polyDraft.ok ? (catById(polyDraft.shape.cat)?.color || "#2f6df6") : "#9aa1ab";
+                  return (
+                    <g data-testid="poly-draft">
+                      <polyline points={ptsAttr([...dp, polyDraft.at])} fill="none" stroke={col} strokeWidth={2 / zoom} strokeDasharray={polyDraft.ok ? undefined : `${4 / zoom} ${3 / zoom}`} />
+                      {dp.map((q, i) => <circle key={i} cx={q.x} cy={q.y} r={(i === 0 && polyDraft.closing ? 7 : 4) / zoom} fill={i === 0 && polyDraft.closing ? col : "#fff"} stroke={col} strokeWidth={1.5 / zoom} />)}
+                    </g>
+                  );
+                })()}
+                {[...guides, ...(polyDraft?.guides || [])].map((gd, i) => "x" in gd
                   ? <line key={`g-${i}`} x1={gd.x} y1={0} x2={gd.x} y2={img.h} stroke="#e6007a" strokeWidth={1 / zoom} />
                   : <line key={`g-${i}`} x1={0} y1={gd.y} x2={img.w} y2={gd.y} stroke="#e6007a" strokeWidth={1 / zoom} />)}
                 {marquee && <rect x={marquee.x0} y={marquee.y0} width={marquee.x1 - marquee.x0} height={marquee.y1 - marquee.y0}
@@ -2491,6 +2539,13 @@ export default function App() {
             </button>
             <button style={tbtn(tool === "pan")} onClick={() => setTool("pan")} title="Pan (P, or hold Space)" aria-label="Pan" data-testid="tool-pan">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 2v12M2 8h12M8 2 6.2 3.8M8 2l1.8 1.8M8 14l-1.8-1.8M8 14l1.8-1.8M2 8l1.8-1.8M2 8l1.8 1.8M14 8l-1.8-1.8M14 8l-1.8 1.8" /></svg>
+            </button>
+            <span style={st.tsep} />
+            <button style={tbtn(areaMode === "rect")} onClick={() => setAreaMode("rect")} title="Draw areas as rectangles" aria-label="Rectangles" data-testid="mode-rect">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2.5" y="4" width="11" height="8" /></svg>
+            </button>
+            <button style={tbtn(areaMode === "poly")} onClick={() => setAreaMode("poly")} title="Draw areas point by point" aria-label="Point by point" data-testid="mode-poly">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"><path d="M3 12.5 2.5 6 7 2.5l6 2.5.5 6-5 2.5Z" /></svg>
             </button>
             <span style={st.tsep} />
             <button style={tbtn(false, !history.past.length)} onClick={undo} disabled={!history.past.length} title="Undo (Ctrl+Z)" aria-label="Undo" data-testid="undo">
