@@ -59,6 +59,25 @@ where local fixture plans/exports go.
   in the export with a hard ERROR flag (export keys `property.roof_void_LEGACY_UNMIGRATED` /
   `property.equipment_legacy`; flag codes `ROOF_VOID_UNMIGRATED` / `EQUIPMENT_LEGACY_COUNTS`).
 
+## Canvas interaction (v8.0)
+
+Selecting, moving, resizing, drawing, snapping, copying and undo / redo follow Google Slides. Every
+rule is in `src/interact.js`, which is pure (no React, no DOM) and covered by
+`tests/v80_interact.test.mjs`; `App.jsx` only passes pointer and key events in and state out. Change
+behaviour there, with a test, not in the handlers.
+
+- A gesture (press, drag, release) is computed from the arrays held at the press, never from the
+  previous move. An undo entry is pushed only when a gesture changed something; a click is not one.
+- **Shapes stay axis-aligned rects and straight lines. No rotation, grouping or new shape fields:**
+  `quantities.js` (union, snapping, C2 netting) reads the same data as before.
+- The selection is one array of keys, `s:<shape id>` / `m:<marker id>`; `selId` / `selMarkerId` are
+  its single-item view for the side panel.
+- Two switches: `WHEEL_ZOOMS` in `interact.js` (false = wheel scrolls, Ctrl + wheel zooms) and
+  `drawLock` in `App.jsx` (a double-clicked tool stays on until Esc; otherwise one shape, then Select).
+- Hooks for an agent driving the page: `data-testid="canvas-toolbar"`, `tool-select`, `tool-pan`,
+  `undo`, `redo`, `selection-overlay`, `multi-selection`; `data-tool` on `canvas-wrap`;
+  `data-cat` / `data-marker` on the tool chips; `data-handle` on resize handles.
+
 ## Browser-test harness (established pattern)
 
 1. Start the dev server via `.claude/launch.json` (`npm run dev`, port 5173) — not a raw shell.
