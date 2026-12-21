@@ -79,6 +79,9 @@ behaviour there, with a test, not in the handlers.
   `sidesPxOf` / `isArea` in `quantities.js`, never `s.w * s.h`; an export row for one carries
   `sides` and its `w` / `l` are the box it fits in. Control test: the same area drawn as a rect and
   as a 4-point shape gives the same numbers everywhere (`tests/v80_poly.test.mjs`).
+- In point-by-point mode a LINE category is placed as a chain (`chain: true` on the draft): each
+  pair of points becomes its own ordinary `line` shape (`I.chainToLines`), so walls drawn this way
+  are the same data as walls dragged one at a time.
 - Netting with turned rects (`unionAreaPx`, `unionPerimeterPx`): no rect turned = the same code path
   and numbers as before v8.0; a group all at one angle (give or take quarter turns) is turned back
   upright and netted exactly, snapping included; mixed angles, and any group holding a many-sided shape, are netted from the real outlines

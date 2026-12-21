@@ -361,26 +361,31 @@ export function updateGesture(g, env, pt, mods = {}) {
 // clicks. A click on the first point (or a second click on the last one) joins the outline back to
 // the start and the shape is done. A point that would make the outline cross itself is refused.
 // A draft is { shape, at, closing, ok, guides }: `at` is where the next point would land.
+//
+// Line categories (wall strip, containment) are placed the same way, as a CHAIN (`chain: true`):
+// point 1 to point 2 is one wall, point 2 to point 3 the next, and so on. The result is ordinary,
+// separate line shapes (chainToLines), exactly as if each had been dragged, so nothing downstream
+// changes. A chain may cross itself, and clicking the first point adds the wall that closes the room.
 export const POLY_CLOSE_PX = 10;   // screen px around the first point that means "close the shape"
 const draftTargets = (env, pts) => { const t = snapTargets(env.shapes.filter(env.liveShape)); for (const p of pts) { t.xs.push(p.x); t.ys.push(p.y); } return t; };
-export function polyBegin(env, shape, pt, mods = {}) {
+export function polyBegin(env, shape, pt, mods = {}, { chain = false } = {}) {
   const guides = [];
   const p = mods.alt ? pt : snapPt(pt, snapTargets(env.shapes.filter(env.liveShape)), SNAP_PX / env.zoom, guides);
-  return { shape: { ...shape, type: "poly", pts: [{ x: p.x, y: p.y }] }, at: p, closing: false, ok: true, guides: [] };
+  return { shape: { ...shape, type: "poly", pts: [{ x: p.x, y: p.y }] }, at: p, closing: false, ok: true, guides: [], chain };
 }
 export function polyHover(d, env, pt, mods = {}) {
   const pts = d.shape.pts, first = pts[0], last = pts[pts.length - 1], guides = [];
   if (pts.length >= 3 && Math.hypot(pt.x - first.x, pt.y - first.y) * env.zoom <= POLY_CLOSE_PX)
-    return { ...d, at: first, closing: true, ok: !chainCrosses(pts, true), guides };
+    return { ...d, at: first, closing: true, ok: d.chain || !chainCrosses(pts, true), guides };
   let p = pt;
   if (mods.shift) p = constrainAngle(last, pt);
   else if (!mods.alt) p = snapPt(pt, draftTargets(env, pts), SNAP_PX / env.zoom, guides);   // own points too: square corners line up
-  return { ...d, at: { x: p.x, y: p.y }, closing: false, ok: !chainCrosses([...pts, p], false), guides };
+  return { ...d, at: { x: p.x, y: p.y }, closing: false, ok: d.chain || !chainCrosses([...pts, p], false), guides };
 }
 // -> { draft } to carry on, or { done: shape } when the click closed it
 export function polyClick(d, env, pt, mods = {}) {
   const h = polyHover(d, env, pt, mods), pts = d.shape.pts, last = pts[pts.length - 1];
-  if (h.closing) return h.ok ? { done: d.shape } : { draft: h };
+  if (h.closing) return h.ok ? { done: d.shape, closed: true } : { draft: h };
   if (Math.hypot(h.at.x - last.x, h.at.y - last.y) * env.zoom < DRAG_PX) {   // a second click on the last point
     const shape = polyFinish(d);
     return shape ? { done: shape } : { draft: h };
@@ -389,7 +394,17 @@ export function polyClick(d, env, pt, mods = {}) {
   return { draft: { ...h, shape: { ...d.shape, pts: [...pts, h.at] } } };
 }
 // Enter: close it as it stands, if it is a shape yet
-export const polyFinish = (d) => (d.shape.pts.length >= 3 && !chainCrosses(d.shape.pts, true) && polyArea(d.shape.pts) > 0 ? d.shape : null);
+export const polyFinish = (d) => {
+  if (d.chain) return d.shape.pts.length >= 2 ? d.shape : null;   // the walls placed so far, left open
+  return d.shape.pts.length >= 3 && !chainCrosses(d.shape.pts, true) && polyArea(d.shape.pts) > 0 ? d.shape : null;
+};
+// a finished chain -> one ordinary line per pair of points, plus the closing one if it was closed
+export function chainToLines(shape, closed, newId) {
+  const { pts, type: _type, id: _id, ...base } = shape, out = [];
+  const n = pts.length, m = closed && n >= 3 ? n : n - 1;
+  for (let i = 0; i < m; i++) { const a = pts[i], b = pts[(i + 1) % n]; if (a.x !== b.x || a.y !== b.y) out.push({ ...base, id: newId(), type: "line", x1: a.x, y1: a.y, x2: b.x, y2: b.y }); }
+  return out;
+}
 // Backspace: take the last point back; null once there is nothing left
 export const polyBack = (d) => (d.shape.pts.length > 1 ? { ...d, shape: { ...d.shape, pts: d.shape.pts.slice(0, -1) }, closing: false } : null);
 

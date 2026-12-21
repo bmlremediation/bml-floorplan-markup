@@ -141,3 +141,47 @@ test("an L-shaped Condition 2 room: one six-point shape equals the two rects it 
   assert.equal(b.condition2_m2, a.condition2_m2);
   assert.equal(b.condition2.footprint_m2 ?? null, a.condition2.footprint_m2 ?? null);
 });
+
+test("wall lines point by point: each pair of points is one ordinary line; the first point closes the room", () => {
+  const env = mkEnv([]); let id = 500; const nid = () => id++;
+  const wall = { id: 1, cat: "wall_strip", room: 1, floorId: "f1", hgt: "full", cornice: true };
+  const run = (pts, end) => { let d = I.polyBegin(env, wall, pts[0], ALT, { chain: true }), r = null; for (const p of pts.slice(1)) { r = I.polyClick(d, env, p, ALT); if (r.done) return r; d = r.draft; } return end(d); };
+  // five points, ended with Enter: four walls, left open
+  const five = P(0, 0, 300, 0, 300, 200, 100, 200, 100, 400);
+  let lines = I.chainToLines(run(five, (d) => ({ done: I.polyFinish(d) })).done, false, nid);
+  assert.equal(lines.length, 4);
+  assert.deepEqual(lines.map((l) => [l.x1, l.y1, l.x2, l.y2]), [[0, 0, 300, 0], [300, 0, 300, 200], [300, 200, 100, 200], [100, 200, 100, 400]]);
+  assert.ok(lines.every((l) => l.type === "line" && l.cat === "wall_strip" && l.hgt === "full" && l.cornice === true && !("pts" in l)));
+  assert.equal(new Set(lines.map((l) => l.id)).size, 4, "each wall has its own id");
+  // clicking the first point adds the wall that closes the room
+  const r = run([...P(0, 0, 300, 0, 300, 200, 0, 200), { x: 2, y: 3 }], () => null);
+  assert.equal(r.closed, true);
+  lines = I.chainToLines(r.done, r.closed, nid);
+  assert.equal(lines.length, 4); assert.deepEqual([lines[3].x1, lines[3].y1, lines[3].x2, lines[3].y2], [0, 200, 0, 0]);
+  // a chain may cross itself (walls are not an area), and two points are already one wall
+  let d = I.polyBegin(env, wall, { x: 0, y: 0 }, ALT, { chain: true });
+  for (const p of P(200, 0, 200, 200)) d = I.polyClick(d, env, p, ALT).draft;
+  assert.equal(I.polyHover(d, env, { x: 100, y: -50 }, ALT).ok, true);
+  let two = I.polyClick(I.polyBegin(env, wall, { x: 0, y: 0 }, ALT, { chain: true }), env, { x: 50, y: 0 }, ALT).draft;
+  assert.equal(I.chainToLines(I.polyFinish(two), false, nid).length, 1);
+  assert.equal(I.polyFinish(I.polyBegin(env, wall, { x: 0, y: 0 }, ALT, { chain: true })), null, "one point is no wall");
+  // a double-click on the last point ends the run
+  assert.equal(I.polyClick(two, env, { x: 51, y: 0 }, ALT).done.pts.length, 2);
+});
+
+test("walls placed point by point quantify exactly as the same walls dragged one at a time", () => {
+  const build = (chained) => {
+    const p = project(); const room = p.room("Bed 1");
+    const segs = [[1, 1, 5, 1], [5, 1, 5, 4], [5, 4, 1, 4], [1, 4, 1, 1]];
+    if (!chained) segs.forEach((s) => p.line("wall_strip", room, ...s, { hgt: "full" }));
+    else {
+      let id = 800;
+      const shape = { cat: "wall_strip", room, floorId: "f1", hgt: "full", type: "poly", pts: P(100, 100, 500, 100, 500, 400, 100, 400) };
+      p.p.shapes.push(...I.chainToLines(shape, true, () => id++));
+    }
+    return exportFromProject(p.p).rooms[0];
+  };
+  const a = build(false), b = build(true);
+  assert.equal(a.wall_strip_m2, 33.6); assert.equal(b.wall_strip_m2, a.wall_strip_m2);
+  assert.deepEqual(b.wall_strip, a.wall_strip);
+});

@@ -543,7 +543,7 @@ export default function App() {
     if (tool === "select") { startGesture(I.beginSelect(env(), pt, mods), pt); return; }
     if (tool === "draw" && polyDraft) {   // v8.0 — the next point of a many-sided shape, or the click that closes it
       const r = I.polyClick(polyDraft, env(), pt, mods);
-      if (r.done) finishPoly(r.done); else setPolyDraft(r.draft);
+      if (r.done) { if (polyDraft.chain) finishChain(r.done, !!r.closed); else finishPoly(r.done); } else setPolyDraft(r.draft);
       return;
     }
     if (tool === "draw") {
@@ -567,9 +567,9 @@ export default function App() {
             ...(cat.id === "wall_strip" ? { hgt: wallHgt, cornice: wallCornice, skirting: wallSkirting, skirtingOnly: wallSkirtingOnly,
                                            insulationRemoval: wallInsulation && !wallSkirtingOnly } : {}),
             ...(cat.id === "containment" ? { containMethod } : {}) };   // v7.8 item 6
-      if (cat.kind === "fill" && areaMode === "poly") {
-        const { x: _x, y: _y, w: _w, h: _h, ...base } = s;
-        setPolyDraft(I.polyBegin(env(), base, pt, mods));
+      if (areaMode === "poly") {   // point by point: a many-sided area, or a chain of wall lines
+        const { x: _x, y: _y, w: _w, h: _h, x1: _x1, y1: _y1, x2: _x2, y2: _y2, ...base } = s;
+        setPolyDraft(I.polyBegin(env(), base, pt, mods, { chain: cat.kind !== "fill" }));
         return;
       }
       startGesture(I.beginDraw(env(), s, pt, mods), pt);
@@ -715,6 +715,16 @@ export default function App() {
     setSelection([I.sKey(shape.id)]);
     if (!drawLock) setTool("select");
   };
+  // a chain of wall lines is done: each pair of points is its own ordinary line; one undo step for the run
+  const finishChain = (shape, closed) => {
+    setPolyDraft(null);
+    const lines = shape ? I.chainToLines(shape, closed, nid).filter((s) => keepDrawnShape(s, zoom)) : [];
+    if (!lines.length) return;
+    setHistory((h) => I.histPush(h, { shapes, markers }));
+    setShapes((a) => [...a, ...lines]);
+    setSelection(lines.map((s) => I.sKey(s.id)));
+    if (!drawLock) setTool("select");
+  };
   const deleteSelection = () => {
     if (!selection.length) return;
     const ss = selShapeIds(), ms = selMarkerIds();
@@ -757,6 +767,8 @@ export default function App() {
       return;
     }
     if (polyDraft) {   // v8.0 — while placing points: Esc drops the shape, Enter closes it, Backspace / Ctrl+Z takes the last point back
+      // a chain keeps the walls already placed on Esc or Enter; a half-drawn area is dropped on Esc
+      if (polyDraft.chain && (e.key === "Escape" || e.key === "Enter")) { e.preventDefault(); finishChain(I.polyFinish(polyDraft), false); return; }
       if (e.key === "Escape") { setPolyDraft(null); return; }
       if (e.key === "Enter") { e.preventDefault(); const sh = I.polyFinish(polyDraft); if (sh) finishPoly(sh); return; }
       if (e.key === "Backspace" || e.key === "Delete" || (ctrl && k === "z")) { e.preventDefault(); setPolyDraft(I.polyBack(polyDraft)); return; }
@@ -1405,7 +1417,7 @@ export default function App() {
     <>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Condition 2 (blue):</strong> C2 zone total = gross floor + ceiling + walls of the drawn zone. Do NOT try to exclude strip-out areas from the zone — stripped surfaces are subtracted automatically (the app nets them out of the exported C2 figure; the pricing engine asserts that netted figure, prices strip areas at strip rates and only the REMAINDER at decon rates). Drawing around strip areas double-nets and under-prices the decon. Part-room zones are fine.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Spot cuts:</strong> draw the ACTUAL cutout area (incl. your strip-past-contamination allowance) — quantities price what you draw.</div>
-      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize, drag the round handle to turn a shape. To draw a many-sided area, pick the point-by-point button on the canvas toolbar, click each corner, and click the first point again to close it (Enter also closes, Backspace takes a point back). Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
+      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize, drag the round handle to turn a shape. To draw a many-sided area, pick the point-by-point button on the canvas toolbar, click each corner, and click the first point again to close it (Enter also closes, Backspace takes a point back). Wall strip and containment lines work the same way in that mode: each click after the first lays one line from the previous point, and Enter, Esc or a double-click ends the run. Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floor strip:</strong> every floor-strip shape needs its floor covering selected — the strip rate depends on it and the export hard-errors without it.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Equipment:</strong> place icon markers on the plan (section 3), tagged to the active room — counts export per room. Drymatic markers also need heat mats m². Days are entered once, in Property scope.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floors:</strong> each floor has its OWN plan image and calibration. Labels are yours — the app never names a floor. Roof-void shapes bind to a roof void room; a ceiling void between storeys is scoped with strip-ceiling + its insulation option.</div>
@@ -2541,10 +2553,10 @@ export default function App() {
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 2v12M2 8h12M8 2 6.2 3.8M8 2l1.8 1.8M8 14l-1.8-1.8M8 14l1.8-1.8M2 8l1.8-1.8M2 8l1.8 1.8M14 8l-1.8-1.8M14 8l-1.8 1.8" /></svg>
             </button>
             <span style={st.tsep} />
-            <button style={tbtn(areaMode === "rect")} onClick={() => setAreaMode("rect")} title="Draw areas as rectangles" aria-label="Rectangles" data-testid="mode-rect">
+            <button style={tbtn(areaMode === "rect")} onClick={() => setAreaMode("rect")} title="Draw by dragging: a rectangle or one line" aria-label="Drag to draw" data-testid="mode-rect">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2.5" y="4" width="11" height="8" /></svg>
             </button>
-            <button style={tbtn(areaMode === "poly")} onClick={() => setAreaMode("poly")} title="Draw areas point by point" aria-label="Point by point" data-testid="mode-poly">
+            <button style={tbtn(areaMode === "poly")} onClick={() => setAreaMode("poly")} title="Draw point by point: a many-sided area, or wall after wall" aria-label="Point by point" data-testid="mode-poly">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"><path d="M3 12.5 2.5 6 7 2.5l6 2.5.5 6-5 2.5Z" /></svg>
             </button>
             <span style={st.tsep} />
