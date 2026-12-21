@@ -296,14 +296,125 @@ export function snapRects(rects) {
   });
 }
 
+// ---------- turned rects (v8.0) ----------
+// A rect may carry `rot`, degrees clockwise about its own centre; {x, y, w, h} is the box before
+// the turn. Area and perimeter do not change when a whole drawing is turned, so:
+//   - no rect turned: the rects pass straight through, untouched (every job before v8.0);
+//   - every rect at the same angle, give or take quarter turns (an angled wing drawn at one angle):
+//     the group is turned back upright and the exact snapped union below runs as usual;
+//   - mixed angles: null, and the caller unions the real outlines (polyUnion below).
+export const ROT_SAME_DEG = 0.05;
+const rotOfRect = (r) => (Number.isFinite(r.rot) ? ((r.rot % 360) + 360) % 360 : 0);
+export function uprightRects(rects) {
+  if (!rects.some((r) => rotOfRect(r))) return rects;
+  const mod90 = (a) => ((a % 90) + 90) % 90;
+  const th = mod90(rotOfRect(rects[0]));
+  const off = (r) => { const d = Math.abs(mod90(rotOfRect(r)) - th); return Math.min(d, 90 - d); };
+  if (rects.some((r) => off(r) > ROT_SAME_DEG)) return null;
+  const a = -th * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a);
+  return rects.map((r) => {
+    const quarter = Math.round((rotOfRect(r) - th) / 90) % 2 !== 0;
+    const w = quarter ? r.h : r.w, h = quarter ? r.w : r.h;
+    const cx0 = r.x + r.w / 2, cy0 = r.y + r.h / 2;
+    const cx = th ? cx0 * cs - cy0 * sn : cx0, cy = th ? cx0 * sn + cy0 * cs : cy0;
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  });
+}
+const cornersOfRect = (r) => {
+  const a = rotOfRect(r) * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a), cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  return [[-r.w / 2, -r.h / 2], [r.w / 2, -r.h / 2], [r.w / 2, r.h / 2], [-r.w / 2, r.h / 2]].map(([dx, dy]) => ({ x: cx + dx * cs - dy * sn, y: cy + dx * sn + dy * cs }));
+};
+// Union of rects at MIXED angles, from their real outlines. Area is exact: the plane is cut into
+// horizontal strips at every corner and every crossing, and inside a strip no two edges cross, so
+// the covered width at the strip's middle times its height is the covered area. Perimeter keeps
+// each piece of each outline that is not inside another rect. Edges within SNAP_PX of each other
+// count as the same wall, as snapRects does for upright rects: two rects drawn to abut lose the
+// wall between them, and an edge two rects share on the outside is counted once.
+export function polyUnion(rects) {
+  const polys = rects.filter((r) => r.w > 0 && r.h > 0).map(cornersOfRect);
+  if (!polys.length) return { area: 0, perimeter: 0 };
+  const edges = polys.map((P) => P.map((a, k) => ({ a, b: P[(k + 1) % 4] })));
+  const cross = (e, f) => {   // parameter along e where it crosses f, or null
+    const rx = e.b.x - e.a.x, ry = e.b.y - e.a.y, sx = f.b.x - f.a.x, sy = f.b.y - f.a.y, den = rx * sy - ry * sx;
+    if (Math.abs(den) < 1e-9) return null;
+    const t = ((f.a.x - e.a.x) * sy - (f.a.y - e.a.y) * sx) / den, u = ((f.a.x - e.a.x) * ry - (f.a.y - e.a.y) * rx) / den;
+    return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? t : null;
+  };
+  // ---- area ----
+  const ys = new Set(polys.flat().map((p) => p.y));
+  for (let i = 0; i < edges.length; i++) for (let j = i + 1; j < edges.length; j++)
+    for (const e of edges[i]) for (const f of edges[j]) { const t = cross(e, f); if (t != null) ys.add(e.a.y + t * (e.b.y - e.a.y)); }
+  const yl = [...ys].sort((a, b) => a - b);
+  let area = 0;
+  for (let k = 0; k < yl.length - 1; k++) {
+    const y0 = yl[k], y1 = yl[k + 1], ym = (y0 + y1) / 2;
+    if (y1 - y0 <= 0) continue;
+    const spans = [];
+    for (const E of edges) {
+      const xs = [];
+      for (const e of E) if ((e.a.y - ym) * (e.b.y - ym) < 0) xs.push(e.a.x + (ym - e.a.y) / (e.b.y - e.a.y) * (e.b.x - e.a.x));
+      if (xs.length >= 2) spans.push([Math.min(...xs), Math.max(...xs)]);
+    }
+    spans.sort((a, b) => a[0] - b[0]);
+    let covered = 0, end = -Infinity;
+    for (const [a, b] of spans) { if (b <= end) continue; covered += b - Math.max(a, end); end = b; }
+    area += covered * (y1 - y0);
+  }
+  // ---- perimeter ----
+  const tol = SNAP_PX;
+  const distToEdge = (p, e) => {
+    const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, ((p.x - e.a.x) * dx + (p.y - e.a.y) * dy) / l2)) : 0;
+    return Math.hypot(p.x - (e.a.x + t * dx), p.y - (e.a.y + t * dy));
+  };
+  const inside = (p, j) => { const sg = edges[j].map((e) => (e.b.x - e.a.x) * (p.y - e.a.y) - (e.b.y - e.a.y) * (p.x - e.a.x)); return sg.every((v) => v > 0) || sg.every((v) => v < 0); };
+  const nearEdge = (p, j) => edges[j].some((e) => distToEdge(p, e) <= tol);
+  const centre = (j) => ({ x: (polys[j][0].x + polys[j][2].x) / 2, y: (polys[j][0].y + polys[j][2].y) / 2 });
+  let perimeter = 0;
+  for (let i = 0; i < edges.length; i++) {
+    const ci = centre(i);
+    for (const e of edges[i]) {
+      const len = Math.hypot(e.b.x - e.a.x, e.b.y - e.a.y);
+      if (!len) continue;
+      const ux = (e.b.x - e.a.x) / len, uy = (e.b.y - e.a.y) / len;
+      let nx = -uy, ny = ux;   // unit normal, made to point OUT of rect i
+      if ((ci.x - e.a.x) * nx + (ci.y - e.a.y) * ny > 0) { nx = -nx; ny = -ny; }
+      const ts = [0, 1];
+      for (let j = 0; j < edges.length; j++) {
+        if (j === i) continue;
+        for (const f of edges[j]) { const t = cross(e, f); if (t != null) ts.push(t); }
+        // where another rect's corner sits on this edge, so an edge that runs alongside is split there
+        for (const q of polys[j]) { const t = ((q.x - e.a.x) * ux + (q.y - e.a.y) * uy) / len; if (t > 0 && t < 1 && distToEdge(q, e) <= tol) ts.push(t); }
+      }
+      ts.sort((a, b) => a - b);
+      for (let k = 0; k < ts.length - 1; k++) {
+        const t0 = ts[k], t1 = ts[k + 1];
+        if (t1 - t0 <= 1e-12) continue;
+        const tm = (t0 + t1) / 2, m = { x: e.a.x + tm * (e.b.x - e.a.x), y: e.a.y + tm * (e.b.y - e.a.y) };
+        const probe = { x: m.x + nx * 2 * tol, y: m.y + ny * 2 * tol };
+        let keep = true;
+        for (let j = 0; j < edges.length && keep; j++) {
+          if (j === i) continue;
+          if (nearEdge(m, j)) { if (inside(probe, j) || j < i) keep = false; }   // the same wall: gone if j lies beyond it, else counted once
+          else if (inside(m, j)) keep = false;
+        }
+        if (keep) perimeter += (t1 - t0) * len;
+      }
+    }
+  }
+  return { area, perimeter };
+}
+
 // ---------- rectangle union PERIMETER (v4.1 — geometry fix) ----------
 // The wall component of a room's surface is perimeter x height, NOT area x height. Summing
 // area*H treated the footprint number as if it were a perimeter, which is only true when
 // L*W == 2*(L+W) (a 4x4 m room). Small rooms were UNDER-read (1x1: -62%), large rooms
 // OVER-read (10x10: +49%). Exact for axis-aligned rects: compress coordinates, mark filled
 // cells, and count the boundary edges between a filled cell and empty space.
-export function unionPerimeterPx(rawRects) {
-  if (!rawRects.length) return 0;
+export function unionPerimeterPx(turnedRects) {
+  if (!turnedRects.length) return 0;
+  const rawRects = uprightRects(turnedRects);
+  if (!rawRects) return turnedRects.length === 1 ? 2 * (turnedRects[0].w + turnedRects[0].h) : polyUnion(turnedRects).perimeter;
   const rects = snapRects(rawRects);
   const xs = [...new Set(rects.flatMap((r) => [r.x, r.x + r.w]))].sort((a, b) => a - b);
   const ys = [...new Set(rects.flatMap((r) => [r.y, r.y + r.h]))].sort((a, b) => a - b);
@@ -332,7 +443,9 @@ export function unionPerimeterPx(rawRects) {
 // Coordinate-compression sweep in raw px space (scale is uniform, so unioning in px then
 // squaring the scale afterward is equivalent and avoids per-rect conversions). Overlapping
 // C2 shapes must never have their overlap counted twice; abutting shapes sum exactly.
-export function unionAreaPx(rawRects) {
+export function unionAreaPx(turnedRects) {
+  const rawRects = uprightRects(turnedRects);
+  if (!rawRects) return polyUnion(turnedRects).area;
   const rects = snapRects(rawRects);   // v4.2 — same snapped geometry as the perimeter
   if (!rects.length) return 0;
   if (rects.length === 1) return rects[0].w * rects[0].h;
@@ -579,7 +692,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       let c2Footprint = 0, c2Surface = 0, overlapNetted = false;
       const heightGroups = [];
       for (const [h, group] of groupEntries) {
-        const rects = group.map((g) => ({ x: g.s.x, y: g.s.y, w: g.s.w, h: g.s.h }));
+        const rects = group.map((g) => ({ x: g.s.x, y: g.s.y, w: g.s.w, h: g.s.h, rot: g.s.rot }));
         const sumFootprints = group.reduce((a, g) => a + g.m2, 0);
         const unionM2raw = unionAreaPx(rects) * rowScale * rowScale;
         const unionPerimM = unionPerimeterPx(rects) * rowScale;
@@ -608,7 +721,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       } else {
         const parts = groupEntries.map(([h, group]) => {
           const label = group.length > 1 ? `[${group.map((g) => `(${g.w}×${g.l})`).join("+")}]` : `(${group[0].w}×${group[0].l})`;
-          const gFp = round2(unionAreaPx(group.map((g) => ({ x: g.s.x, y: g.s.y, w: g.s.w, h: g.s.h }))) * rowScale * rowScale);
+          const gFp = round2(unionAreaPx(group.map((g) => ({ x: g.s.x, y: g.s.y, w: g.s.w, h: g.s.h, rot: g.s.rot }))) * rowScale * rowScale);
           return `${label} fp=${gFp} ×(2+${h}H) = ${round2(gFp * (2 + h))}`;
         });
         c2Working = `${parts.join(" + ")} → surface Σ = ${round2(c2Surface)} → −(${round2(c2Deduct)}) = ${round2(c2Net)}`;
@@ -758,7 +871,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       const fs = flagged.filter((s) => (s.floorId ?? f.id) === f.id && s.floorId === f.id);
       if (!fs.length) continue;
       const sc = f.scale;
-      const toRect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h });
+      const toRect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot });
       const areaOf = (arr) => sc ? unionAreaPx(arr.map(toRect)) * sc * sc : 0;
       const bShapes = fs.filter((s) => s.insulationType !== "blown_in");   // default/batts
       const nShapes = fs.filter((s) => s.insulationType === "blown_in");

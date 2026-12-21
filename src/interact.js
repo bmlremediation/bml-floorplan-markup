@@ -1,7 +1,10 @@
 // v8.0 — canvas interaction, modelled on Google Slides / PowerPoint: select, multi-select, marquee,
 // move, resize, draw, snap, copy and undo / redo. Pure (no React, no DOM), so node tests reach all
 // of it. It never changes what a shape IS: rects stay {x, y, w, h}, lines stay {x1, y1, x2, y2},
-// markers stay {x, y}; quantities.js reads exactly the data it always has.
+// markers stay {x, y}; quantities.js reads exactly the data it always has. The one addition is a
+// rect's optional `rot` (degrees clockwise about its own centre): {x, y, w, h} is still the box
+// BEFORE the turn, so its width, length and area read the same at any angle. A rect that was never
+// turned has no `rot` key at all.
 //
 // A gesture is one press-drag-release. begin*() returns it, updateGesture() is called on every
 // pointer move and endGesture() on release. Each returns the WHOLE next state computed from the
@@ -10,6 +13,8 @@
 
 export const DRAG_PX = 3;          // screen px a press must travel before it becomes a drag
 export const SNAP_PX = 6;          // screen px within which an edge or end snaps
+export const ROT_STEP = 15;        // degrees: Shift while turning a shape
+export const ROT_SNAP_DEG = 3;     // degrees within which a turn settles on square or on another shape's angle
 export const HANDLE_PX = 7;        // screen px radius of a resize handle's hit area
 export const HISTORY_MAX = 100;
 export const WHEEL_ZOOMS = false;  // false = Slides: wheel scrolls, Ctrl + wheel / pinch zooms. true = wheel zooms.
@@ -23,9 +28,32 @@ export const onlyShapeId = (sel) => (sel.length === 1 && sel[0][0] === "s" ? Num
 export const onlyMarkerId = (sel) => (sel.length === 1 && sel[0][0] === "m" ? Number(sel[0].slice(2)) : null);
 
 // ---------- geometry ----------
-export const boundsOf = (s) => s.type === "rect"
-  ? { x0: s.x, y0: s.y, x1: s.x + s.w, y1: s.y + s.h }
-  : { x0: Math.min(s.x1, s.x2), y0: Math.min(s.y1, s.y2), x1: Math.max(s.x1, s.x2), y1: Math.max(s.y1, s.y2) };
+export const rotOf = (s) => (s.type === "rect" && Number.isFinite(s.rot) ? s.rot : 0);
+export const centerOf = (s) => s.type === "rect" ? { x: s.x + s.w / 2, y: s.y + s.h / 2 } : { x: (s.x1 + s.x2) / 2, y: (s.y1 + s.y2) / 2 };
+const turn = (p, c, deg) => {
+  if (!deg) return p;
+  const a = deg * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a), dx = p.x - c.x, dy = p.y - c.y;
+  return { x: c.x + dx * cs - dy * sn, y: c.y + dx * sn + dy * cs };
+};
+// a point on screen, seen from the rect's own un-turned frame (and back)
+export const toLocal = (s, p) => turn(p, centerOf(s), -rotOf(s));
+export const toWorld = (s, p) => turn(p, centerOf(s), rotOf(s));
+// the four corners as drawn: nw, ne, se, sw of the un-turned box, turned
+export const cornersOf = (s) => [[s.x, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y + s.h], [s.x, s.y + s.h]].map(([x, y]) => toWorld(s, { x, y }));
+const boxOf = (s) => ({ x0: s.x, y0: s.y, x1: s.x + s.w, y1: s.y + s.h });
+// the upright box that encloses the shape as drawn (marquee, move-snapping)
+export const boundsOf = (s) => {
+  if (s.type !== "rect") return { x0: Math.min(s.x1, s.x2), y0: Math.min(s.y1, s.y2), x1: Math.max(s.x1, s.x2), y1: Math.max(s.y1, s.y2) };
+  if (!rotOf(s)) return boxOf(s);
+  const c = cornersOf(s), xs = c.map((p) => p.x), ys = c.map((p) => p.y);
+  return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+};
+// 0 <= rot < 360, two decimals; a rect back at 0 loses the key, so it is the same data as one never turned
+export const withRot = (s, deg) => {
+  const r = Math.round((((deg % 360) + 360) % 360) * 100) / 100 % 360;
+  const { rot: _rot, ...rest } = s;
+  return r ? { ...rest, rot: r } : rest;
+};
 export const moveShape = (s, dx, dy) => s.type === "rect"
   ? { ...s, x: s.x + dx, y: s.y + dy }
   : { ...s, x1: s.x1 + dx, y1: s.y1 + dy, x2: s.x2 + dx, y2: s.y2 + dy };
@@ -39,7 +67,7 @@ export const distToSeg = (p, s) => {
 };
 export const hitShape = (s, p, zoom) => {
   const t = 6 / zoom;
-  if (s.type === "rect") return p.x >= s.x - t && p.x <= s.x + s.w + t && p.y >= s.y - t && p.y <= s.y + s.h + t;
+  if (s.type === "rect") { const q = toLocal(s, p); return q.x >= s.x - t && q.x <= s.x + s.w + t && q.y >= s.y - t && q.y <= s.y + s.h + t; }
   return distToSeg(p, s) < t + 4 / zoom;
 };
 
@@ -54,22 +82,30 @@ export const constrainAngle = (p0, p) => {
   return { x: p0.x + Math.sign(dx) * d, y: p0.y + Math.sign(dy) * d };
 };
 
-// ---------- handles: eight on a rect (Slides), the two ends on a line ----------
+// ---------- handles: eight on a rect plus the rotate handle above it (Slides), the two ends on a line ----------
 const RECT_HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+export const ROT_HANDLE_PX = 24;   // screen px the rotate handle stands off the top edge
 export const HANDLE_CURSOR = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize",
-  n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", p1: "crosshair", p2: "crosshair" };
+  n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", p1: "crosshair", p2: "crosshair", rot: "grab" };
+// the resize arrow that matches the way a handle faces once the rect is turned
+const HANDLE_DEG = { e: 0, se: 45, s: 90, sw: 135, w: 180, nw: 225, n: 270, ne: 315 };
+const AXIS_CURSOR = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"];
+export const handleCursor = (h, rot = 0) => (h in HANDLE_DEG ? AXIS_CURSOR[((Math.round((HANDLE_DEG[h] + rot) / 45) % 4) + 4) % 4] : HANDLE_CURSOR[h]);
 export const handlesOf = (s, zoom = 1) => {
   if (s.type !== "rect") return [{ id: "p1", x: s.x1, y: s.y1 }, { id: "p2", x: s.x2, y: s.y2 }];
-  const { x0, y0, x1, y1 } = boundsOf(s), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const { x0, y0, x1, y1 } = boxOf(s), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   const at = { nw: [x0, y0], n: [cx, y0], ne: [x1, y0], e: [x1, cy], se: [x1, y1], s: [cx, y1], sw: [x0, y1], w: [x0, cy] };
   // a rect too small on screen keeps its corners only, so the edge handles never cover them
   const wide = s.w * zoom >= 28, tall = s.h * zoom >= 28;
-  return RECT_HANDLES.filter((h) => h.length === 2 || ((h === "n" || h === "s") ? wide : tall)).map((h) => ({ id: h, x: at[h][0], y: at[h][1] }));
+  const hs = RECT_HANDLES.filter((h) => h.length === 2 || ((h === "n" || h === "s") ? wide : tall)).map((h) => ({ id: h, ...toWorld(s, { x: at[h][0], y: at[h][1] }) }));
+  const stem = toWorld(s, { x: cx, y: y0 });
+  return [...hs, { id: "rot", ...toWorld(s, { x: cx, y: y0 - ROT_HANDLE_PX / zoom }), sx: stem.x, sy: stem.y }];
 };
 export const hitHandle = (s, p, zoom) => {
   const t = HANDLE_PX / zoom;
-  // corners first: on a small rect they win over an edge handle
-  const hs = handlesOf(s, zoom).sort((a, b) => b.id.length - a.id.length);
+  // rotate, then corners, then edges: on a small rect the corners win over an edge handle
+  const rank = (h) => (h.id === "rot" ? 0 : h.id.length === 2 ? 1 : 2);
+  const hs = handlesOf(s, zoom).sort((a, b) => rank(a) - rank(b));
   return hs.find((h) => Math.hypot(p.x - h.x, p.y - h.y) <= t)?.id ?? null;
 };
 
@@ -96,7 +132,7 @@ export function snapTargets(shapes) {
   const xs = [], ys = [], pts = [];
   for (const s of shapes) {
     const b = boundsOf(s); xs.push(b.x0, b.x1); ys.push(b.y0, b.y1);
-    if (s.type === "rect") pts.push({ x: b.x0, y: b.y0 }, { x: b.x1, y: b.y0 }, { x: b.x0, y: b.y1 }, { x: b.x1, y: b.y1 });
+    if (s.type === "rect") pts.push(...cornersOf(s));
     else pts.push({ x: s.x1, y: s.y1 }, { x: s.x2, y: s.y2 });
   }
   return { xs, ys, pts };
@@ -119,8 +155,16 @@ const snapPt = (pt, t, tol, guides, { x = true, y = true } = {}) => {
   return out;
 };
 
+// A turned rect resizes in its own frame: the pointer is read there, the box is resized as if it
+// were upright, and the result is put back so the corner or edge opposite the handle has not moved.
 export function resizeRect(orig, handle, pt, keepAspect = false) {
-  const b = boundsOf(orig);
+  if (!rotOf(orig)) return resizeBox(orig, handle, pt, keepAspect);
+  const c0 = centerOf(orig), n = resizeBox(orig, handle, toLocal(orig, pt), keepAspect);
+  const c = turn(centerOf(n), c0, rotOf(orig));
+  return { ...n, x: c.x - n.w / 2, y: c.y - n.h / 2 };
+}
+function resizeBox(orig, handle, pt, keepAspect) {
+  const b = boxOf(orig);
   const W = handle.includes("w"), E = handle.includes("e"), N = handle.includes("n"), S = handle.includes("s");
   if (keepAspect && handle.length === 2 && orig.w > 0 && orig.h > 0) {
     const ax = W ? b.x1 : b.x0, ay = N ? b.y1 : b.y0, ar = orig.w / orig.h;
@@ -144,6 +188,7 @@ export function beginSelect(env, pt, mods = {}) {
   if (one != null) {
     const s = env.shapes.find((x) => x.id === one);
     const h = s && env.liveShape(s) ? hitHandle(s, pt, env.zoom) : null;
+    if (h === "rot") return { type: "rotate", id: one, orig: s, start: pt, base, selection: env.selection };
     if (h) return { type: "resize", id: one, handle: h, orig: s, start: pt, base, selection: env.selection };
   }
   const hits = hitAll(env, pt);
@@ -224,11 +269,31 @@ export function updateGesture(g, env, pt, mods = {}) {
       next = rectFrom(o, g.start.x, g.start.y, p.x, p.y);
     } else {
       const keep = !!mods.shift && g.handle.length === 2;
-      const p = t && !keep ? snapPt(pt, t, tol, guides, { x: /[ew]/.test(g.handle), y: /[ns]/.test(g.handle) }) : pt;
+      const p = t && !keep && !rotOf(o) ? snapPt(pt, t, tol, guides, { x: /[ew]/.test(g.handle), y: /[ns]/.test(g.handle) }) : pt;
       next = resizeRect(o, g.handle, p, keep);
     }
     g = { ...g, last: next };
     return { g, ...state(g, { guides, shapes: g.base.shapes.map((s) => s.id === g.id ? next : s) }) };
+  }
+  if (g.type === "rotate") {
+    const o = g.orig, c = centerOf(o);
+    if (Math.hypot(pt.x - g.start.x, pt.y - g.start.y) * env.zoom < DRAG_PX && !g.last) return { g, ...state(g) };
+    let deg = Math.atan2(pt.y - c.y, pt.x - c.x) * 180 / Math.PI + 90;   // the handle points up at 0
+    if (mods.shift) deg = Math.round(deg / ROT_STEP) * ROT_STEP;
+    else if (!mods.alt) {
+      // settle on square, or on the angle of another turned shape on this floor, so a whole angled
+      // wing ends up at ONE angle and its shapes net against each other exactly
+      const others = g.base.shapes.filter((s) => s.id !== g.id && s.type === "rect" && env.liveShape(s)).map(rotOf);
+      let best = null;
+      for (const r of [0, ...others]) for (let k = -4; k <= 4; k++) {
+        const cand = r + k * 90, d = Math.abs(cand - deg);
+        if (d <= ROT_SNAP_DEG && (!best || d < best.d)) best = { d, cand };
+      }
+      if (best) deg = best.cand;
+    }
+    const next = withRot(o, deg);
+    g = { ...g, last: next };
+    return { g, ...state(g, { shapes: g.base.shapes.map((s) => s.id === g.id ? next : s) }) };
   }
   if (g.type === "marquee") {
     const box = { x0: Math.min(g.start.x, pt.x), y0: Math.min(g.start.y, pt.y), x1: Math.max(g.start.x, pt.x), y1: Math.max(g.start.y, pt.y) };
@@ -261,7 +326,7 @@ export function endGesture(g, env, { keep = () => true } = {}) {
     const r = updateMoveResult(g);
     return done({ ...r, changed });
   }
-  if (g.type === "resize") {
+  if (g.type === "resize" || g.type === "rotate") {
     if (!g.last) return done({});
     return done({ shapes: g.base.shapes.map((s) => s.id === g.id ? g.last : s), changed: true });
   }
@@ -285,7 +350,7 @@ export function hoverCursor(env, pt) {
   if (one != null) {
     const s = env.shapes.find((x) => x.id === one);
     const h = s && env.liveShape(s) ? hitHandle(s, pt, env.zoom) : null;
-    if (h) return HANDLE_CURSOR[h];
+    if (h) return handleCursor(h, rotOf(s));
   }
   return hitAll(env, pt).length ? "move" : "default";
 }
@@ -316,7 +381,7 @@ export function parseClip(text) {
   if (typeof text !== "string" || !text.startsWith(CLIP_PREFIX)) return null;
   try {
     const d = JSON.parse(text.slice(CLIP_PREFIX.length));
-    const okShape = (s) => s && ((s.type === "rect" && [s.x, s.y, s.w, s.h].every(Number.isFinite)) || (s.type === "line" && [s.x1, s.y1, s.x2, s.y2].every(Number.isFinite))) && typeof s.cat === "string";
+    const okShape = (s) => s && ((s.type === "rect" && [s.x, s.y, s.w, s.h].every(Number.isFinite) && (s.rot == null || Number.isFinite(s.rot))) || (s.type === "line" && [s.x1, s.y1, s.x2, s.y2].every(Number.isFinite))) && typeof s.cat === "string";
     const okMarker = (m) => m && typeof m.kind === "string" && Number.isFinite(m.x) && Number.isFinite(m.y);
     return { shapes: (d.shapes || []).filter(okShape), markers: (d.markers || []).filter(okMarker) };
   } catch { return null; }

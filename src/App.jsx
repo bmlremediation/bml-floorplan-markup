@@ -681,6 +681,7 @@ export default function App() {
   }, [view]);
 
   // ---------- editing commands (keyboard, toolbar and side panel all call these) ----------
+  const turnAttr = (s) => { const r = I.rotOf(s); if (!r) return undefined; const c = I.centerOf(s); return `rotate(${r} ${c.x} ${c.y})`; };
   const selShapeIds = () => new Set(I.idsOf(selection, "s")), selMarkerIds = () => new Set(I.idsOf(selection, "m"));
   const applySnapshot = (snap) => {
     setShapes(snap.shapes); setMarkers(snap.markers ?? []);
@@ -975,10 +976,13 @@ export default function App() {
       for (const s of fShapes) {
         const c = catById(s.cat); if (!c) continue;
         if (s.type === "rect") {
+          const turned = I.rotOf(s);   // v8.0 — a turned rect is drawn turned about its own centre
+          if (turned) { const ctr = I.centerOf(s); g.save(); g.translate(ctr.x, ctr.y); g.rotate(turned * Math.PI / 180); g.translate(-ctr.x, -ctr.y); }
           g.fillStyle = hexToRgba(c.color, FILL_OPACITY);
           g.fillRect(s.x, s.y, s.w, s.h);
           g.strokeStyle = c.color; g.lineWidth = Math.max(1.5, fs / 9); g.setLineDash([]);
           g.strokeRect(s.x, s.y, s.w, s.h);
+          if (turned) g.restore();
         } else {
           g.strokeStyle = c.color; g.lineWidth = Math.max(3, fs / 4); g.lineCap = "round";
           // v7.8 item 6 — a tape seal draws dotted, so it reads apart from a zip wall
@@ -1366,7 +1370,7 @@ export default function App() {
     <>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Condition 2 (blue):</strong> C2 zone total = gross floor + ceiling + walls of the drawn zone. Do NOT try to exclude strip-out areas from the zone — stripped surfaces are subtracted automatically (the app nets them out of the exported C2 figure; the pricing engine asserts that netted figure, prices strip areas at strip rates and only the REMAINDER at decon rates). Drawing around strip areas double-nets and under-prices the decon. Part-room zones are fine.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Spot cuts:</strong> draw the ACTUAL cutout area (incl. your strip-past-contamination allowance) — quantities price what you draw.</div>
-      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize. Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
+      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize, drag the round handle to turn a shape. Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floor strip:</strong> every floor-strip shape needs its floor covering selected — the strip rate depends on it and the export hard-errors without it.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Equipment:</strong> place icon markers on the plan (section 3), tagged to the active room — counts export per room. Drymatic markers also need heat mats m². Days are entered once, in Property scope.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floors:</strong> each floor has its OWN plan image and calibration. Labels are yours — the app never names a floor. Roof-void shapes bind to a roof void room; a ceiling void between storeys is scoped with strip-ceiling + its insulation option.</div>
@@ -2396,7 +2400,7 @@ export default function App() {
                 return (
                   <g key={s.id} opacity={dim ? 0.15 : 1}>
                     {s.type === "rect" ? (
-                      <rect x={s.x} y={s.y} width={s.w} height={s.h}
+                      <rect x={s.x} y={s.y} width={s.w} height={s.h} transform={turnAttr(s)}
                         fill={c.color} fillOpacity={FILL_OPACITY}
                         stroke={c.color} strokeWidth={(isSel ? 2.5 : 1.2) / zoom} />
                     ) : (
@@ -2461,10 +2465,15 @@ export default function App() {
               {/* v8.0 — the selection, above every shape and marker so it is never covered */}
               <g style={{ pointerEvents: "none" }} data-testid="selection-overlay">
                 {shapes.filter((s) => selection.includes(I.sKey(s.id)) && liveShape(s)).map((s) => s.type === "rect"
-                  ? <rect key={`so-${s.id}`} x={s.x} y={s.y} width={s.w} height={s.h} fill="none" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                  ? <rect key={`so-${s.id}`} x={s.x} y={s.y} width={s.w} height={s.h} transform={turnAttr(s)} fill="none" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
                   : <line key={`so-${s.id}`} x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2} stroke="#2f6df6" strokeWidth={1.5 / zoom} />)}
-                {sel && liveShape(sel) && I.handlesOf(sel, zoom).map((h) => sel.type === "rect"
-                  ? <rect key={h.id} data-handle={h.id} x={h.x - 4 / zoom} y={h.y - 4 / zoom} width={8 / zoom} height={8 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                {sel && liveShape(sel) && I.handlesOf(sel, zoom).map((h) => h.id === "rot"
+                  ? <g key={h.id}>
+                      <line x1={h.sx} y1={h.sy} x2={h.x} y2={h.y} stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                      <circle data-handle="rot" cx={h.x} cy={h.y} r={5 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                    </g>
+                  : sel.type === "rect"
+                  ? <rect key={h.id} transform={I.rotOf(sel) ? `rotate(${I.rotOf(sel)} ${h.x} ${h.y})` : undefined} data-handle={h.id} x={h.x - 4 / zoom} y={h.y - 4 / zoom} width={8 / zoom} height={8 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
                   : <circle key={h.id} data-handle={h.id} cx={h.x} cy={h.y} r={5 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />)}
                 {guides.map((gd, i) => "x" in gd
                   ? <line key={`g-${i}`} x1={gd.x} y1={0} x2={gd.x} y2={img.h} stroke="#e6007a" strokeWidth={1 / zoom} />

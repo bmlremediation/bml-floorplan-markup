@@ -94,8 +94,8 @@ test("Ctrl-drag leaves the original and moves a copy with a new id and no wall p
 
 test("a rect has eight handles; each resizes its own edges and may flip", () => {
   const s = rect(1, 100, 100, 200, 100);
-  assert.deepEqual(I.handlesOf(s).map((h) => h.id), ["nw", "n", "ne", "e", "se", "s", "sw", "w"]);
-  assert.deepEqual(I.handlesOf(rect(2, 0, 0, 20, 100)).map((h) => h.id), ["nw", "ne", "e", "se", "sw", "w"], "too narrow for top and bottom edge handles");
+  assert.deepEqual(I.handlesOf(s).map((h) => h.id), ["nw", "n", "ne", "e", "se", "s", "sw", "w", "rot"]);
+  assert.deepEqual(I.handlesOf(rect(2, 0, 0, 20, 100)).map((h) => h.id), ["nw", "ne", "e", "se", "sw", "w", "rot"], "too narrow for top and bottom edge handles");
   const at = (h, pt, keep) => { const r = I.resizeRect(s, h, pt, keep); return [r.x, r.y, r.w, r.h]; };
   assert.deepEqual(at("e", { x: 350, y: 999 }), [100, 100, 250, 100], "an edge handle ignores the other axis");
   assert.deepEqual(at("n", { x: 999, y: 50 }), [100, 50, 200, 150]);
