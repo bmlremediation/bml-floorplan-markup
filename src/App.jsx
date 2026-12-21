@@ -23,8 +23,9 @@ import { ringColour } from "./dimErase.js";                              // v7.1
 import { makeClaudeApi } from "./claudeApi.js";
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
          FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
-         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge } from "./quantities.js";
+         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge, isArea } from "./quantities.js";
 import { toolForKey, isTypingTarget, buildChangeRequest } from "./appTools.js";
+import * as I from "./interact.js";
 
 const FILL_OPACITY = 0.35;
 
@@ -132,13 +133,17 @@ export default function App() {
   const [jobQuery, setJobQuery] = useState("");    // v7.1 — home-screen job filter
   // shapes
   const [shapes, setShapes] = useState([]);
-  const [selId, setSelId] = useState(null);
-  const [undoStack, setUndoStack] = useState([]);
+  // v8.0 — ONE selection for shapes and markers: an array of keys, "s:<id>" / "m:<id>" (interact.js).
+  // selId / selMarkerId are the single-item view of it that the side panel edits.
+  const [selection, setSelection] = useState([]);
+  const selId = I.onlyShapeId(selection), selMarkerId = I.onlyMarkerId(selection);
+  const setSelId = (id) => setSelection(id == null ? [] : [I.sKey(id)]);
+  const setSelMarkerId = (id) => setSelection(id == null ? [] : [I.mKey(id)]);
+  const [history, setHistory] = useState(I.emptyHistory);   // undo AND redo
   // v7.0 — equipment markers: {id, kind, room, floorId, x, y, heatMatsM2?}. Flat + floor-tagged
   // exactly like shapes. selMarkerId is a SEPARATE selection channel from selId so shape and
   // marker selection can never point at each other's ids.
   const [markers, setMarkers] = useState([]);
-  const [selMarkerId, setSelMarkerId] = useState(null);
   const [activeMarkerKind, setActiveMarkerKind] = useState(MARKER_KINDS[0].id);
   // v7.0 item 6 — instructions modal: shown once per NEW job, acknowledged explicitly.
   const [instructionsOpen, setInstructionsOpen] = useState(false);
@@ -171,6 +176,18 @@ export default function App() {
   const innerRef = useRef(null);
   const drag = useRef(null);
   const spaceDown = useRef(false);
+  // v8.0 — canvas gesture state (interact.js does the geometry; this only holds what is in flight)
+  const gesture = useRef(null);        // { g, sel0, pt } for a select / draw / place drag
+  const pointers = useRef(new Map());  // touch points down, for two-finger pan and pinch
+  const pasteN = useRef(0);            // pastes since the last copy: each lands a step further out
+  const [guides, setGuides] = useState([]);
+  const [marquee, setMarquee] = useState(null);
+  const [hover, setHover] = useState("default");
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [panning, setPanning] = useState(false);
+  const [drawLock, setDrawLock] = useState(false);   // double-click a tool: keep drawing until Esc
+  const [areaMode, setAreaMode] = useState("rect");  // v8.0 — how an area is drawn: "rect" (drag a box) or "poly" (point by point)
+  const [polyDraft, setPolyDraft] = useState(null);  // the many-sided shape being placed, between clicks
   const idRef = useRef(1);
   const nid = () => idRef.current++;
   const saveTimer = useRef(null);
@@ -223,8 +240,8 @@ export default function App() {
     const id = String(Date.now());
     storedAtRef.current = null; conflictWarned.current = false;
     setJobId(id); setJobName(""); setRooms([]); setActiveRoom(null);
-    setShapes([]); setSelId(null); setUndoStack([]);
-    setMarkers([]); setSelMarkerId(null);
+    setShapes([]); setSelection([]); setHistory(I.emptyHistory);
+    setMarkers([]);
     setFloors([newFloor(FIRST_FLOOR_ID)]); setActiveFloor(FIRST_FLOOR_ID);
     setImg(null); idRef.current = 1; loadedRef.current = true;
     pendingRescale.current = null;
@@ -254,8 +271,8 @@ export default function App() {
     setJobId(id); setJobName(meta.name || ""); setRooms(mig.rooms);
     setActiveRoom(mig.rooms.find((r) => r.floorId === af)?.id ?? null);
     setShapes(mig.shapes); setFloors(mig.floors); setActiveFloor(af);
-    setMarkers(mig.markers); setSelMarkerId(null);
-    setSelId(null); setUndoStack([]);
+    setMarkers(mig.markers);
+    setSelection([]); setHistory(I.emptyHistory);
     setProperty(migrateProperty(meta.property));
     setHiddenCats(new Set()); setHiddenRooms(new Set());
     pendingRescale.current = null;
@@ -403,7 +420,7 @@ export default function App() {
           const f = w / pr.w;
           const aspectOk = Math.abs(h / w - pr.h / pr.w) < 0.02;
           if (f !== 1) {
-            setShapes((prev) => prev.map((s) => (s.floorId ?? fid) !== fid ? s : (s.type === "rect"
+            setShapes((prev) => prev.map((s) => (s.floorId ?? fid) !== fid ? s : s.type === "poly" ? { ...s, pts: s.pts.map((q) => ({ x: q.x * f, y: q.y * f })) } : (s.type === "rect"
               ? { ...s, x: s.x * f, y: s.y * f, w: s.w * f, h: s.h * f }
               : { ...s, x1: s.x1 * f, y1: s.y1 * f, x2: s.x2 * f, y2: s.y2 * f })));
             patchFloor(fid, (fl) => ({
@@ -457,6 +474,10 @@ export default function App() {
       for (const it of e.clipboardData?.items || []) {
         if (it.type.startsWith("image/")) { loadImageFile(it.getAsFile()); e.preventDefault(); return; }
       }
+      // v8.0 — Ctrl+V of shapes copied in this app (any tab or job); each paste lands a step further out
+      if (isTypingTarget(e.target) || !img) return;
+      const clip = I.parseClip(e.clipboardData?.getData("text/plain"));
+      if (clip) { e.preventDefault(); insertCopies(clip.shapes, clip.markers, 14 * ++pasteN.current); }
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
@@ -484,45 +505,45 @@ export default function App() {
   // — reproduced: edit 3.1 → undo a shape → 2.7). Restore therefore touches rooms only when
   // the entry carries them.
   const pushUndo = useCallback((withRooms = false) =>
-    setUndoStack((s) => [...s.slice(-49), { shapes, markers, ...(withRooms ? { rooms } : {}) }]), [shapes, rooms, markers]);
+    setHistory((h) => I.histPush(h, { shapes, markers, ...(withRooms ? { rooms } : {}) })), [shapes, rooms, markers]);
 
-  // ---------- pointer handling ----------
+  // ---------- pointer handling (v8.0 — select, move, resize and draw as in Google Slides) ----------
+  // interact.js holds every rule; these handlers only pass pointer events in and state out.
+  const liveShape = (s) => (s.floorId ?? activeFloor) === activeFloor && !hiddenCats.has(s.cat) && !hiddenRooms.has(s.room);
+  const liveMarker = (m) => (m.floorId ?? activeFloor) === activeFloor && !hiddenRooms.has(m.room);
+  const env = () => ({ shapes, markers, selection, zoom, liveShape, liveMarker, markerRadius: (m) => markerSizePx(m) / 2, newId: nid });
+  const modsOf = (e) => ({ shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey, alt: e.altKey });
+  const showGesture = (r) => {
+    setShapes(r.shapes); setMarkers(r.markers); setSelection(r.selection); setMarquee(r.marquee);
+    setGuides((cur) => (cur.length || r.guides.length ? r.guides : cur));
+  };
+  const startGesture = (g, pt) => { gesture.current = { g, sel0: selection, pt }; showGesture({ ...g.base, selection: g.selection, guides: [], marquee: null }); };
+  // Esc, a lost pointer or a second finger: the drag never happened.
+  const abortGesture = () => {
+    const gc = gesture.current; if (!gc) return false;
+    gesture.current = null;
+    showGesture({ ...I.cancelGesture(gc.g, gc.sel0), guides: [], marquee: null });
+    return true;
+  };
+  const pinchNow = () => { const [a, b] = [...pointers.current.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 }; };
+
   const onPointerDown = (e) => {
     if (!img) return;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    if (tool === "pan" || spaceDown.current || e.button === 1) {
-      drag.current = { mode: "pan", sx: e.clientX, sy: e.clientY, p: { ...pan } }; return;
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* a pointer the browser no longer tracks: the drag still works inside the canvas */ }
+    if (e.pointerType === "touch") {
+      pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.current.size === 2) { abortGesture(); drag.current = { mode: "pinch", ...pinchNow(), zoom, pan: { ...pan } }; return; }
+      if (pointers.current.size > 2) return;
     }
-    const pt = toImg(e);
-    if (tool === "select") {
-      // v7.0 — markers are small and sit on top of everything, so they get first refusal on a
-      // click. A marker hit selects/moves the marker; shape cycling is untouched underneath.
-      const mHit = [...markers].reverse().find((m) => (m.floorId ?? activeFloor) === activeFloor && hitMarker(m, pt));
-      if (mHit) {
-        setSelMarkerId(mHit.id); setSelId(null);
-        pushUndo();
-        drag.current = { mode: "marker-move", id: mHit.id, sx: pt.x, sy: pt.y, orig: { ...mHit } };
-        return;
-      }
-      setSelMarkerId(null);
-      const sel = shapes.find((s) => s.id === selId);
-      if (sel) {
-        const h = hitHandle(sel, pt);
-        if (h !== null) { pushUndo(); drag.current = { mode: "handle", h, id: sel.id }; return; }
-      }
-      // Click-to-cycle-underneath: collect every shape under the point, topmost first (z-order
-      // = draw order, so reverse). If the current selection is among them, advance to the next
-      // one down (wrapping back to the top) so a shape hidden underneath another is reachable by
-      // clicking the same spot again. A fresh click (no prior selection at this point) always
-      // grabs the topmost hit, so normal click-drag is unaffected.
-      const hits = [...shapes].reverse().filter((s) => (s.floorId ?? activeFloor) === activeFloor && hitShape(s, pt));
-      let hit = null;
-      if (hits.length) {
-        const idx = selId != null ? hits.findIndex((s) => s.id === selId) : -1;
-        hit = idx === -1 ? hits[0] : hits[(idx + 1) % hits.length];
-      }
-      if (hit) { setSelId(hit.id); pushUndo(); drag.current = { mode: "move", id: hit.id, sx: pt.x, sy: pt.y, orig: { ...hit } }; }
-      else setSelId(null);
+    if (tool === "pan" || spaceDown.current || e.button === 1) {
+      drag.current = { mode: "pan", sx: e.clientX, sy: e.clientY, p: { ...pan } }; setPanning(true); return;
+    }
+    if (e.button !== 0) return;
+    const pt = toImg(e), mods = modsOf(e);
+    if (tool === "select") { startGesture(I.beginSelect(env(), pt, mods), pt); return; }
+    if (tool === "draw" && polyDraft) {   // v8.0 — the next point of a many-sided shape, or the click that closes it
+      const r = I.polyClick(polyDraft, env(), pt, mods);
+      if (r.done) { if (polyDraft.chain) finishChain(r.done, !!r.closed); else finishPoly(r.done); } else setPolyDraft(r.draft);
       return;
     }
     if (tool === "draw") {
@@ -536,7 +557,6 @@ export default function App() {
         if (!rv) return;
         roomForShape = rv.id;
       }
-      pushUndo();
       const s = cat.kind === "fill"
         ? { id: nid(), type: "rect", cat: cat.id, room: roomForShape, floorId: activeFloor, x: pt.x, y: pt.y, w: 0, h: 0,
             ...(INSULATION_CATS.has(cat.id) ? { insulation: roofInsulation, insulationType: roofInsulationType } : {}),
@@ -547,21 +567,22 @@ export default function App() {
             ...(cat.id === "wall_strip" ? { hgt: wallHgt, cornice: wallCornice, skirting: wallSkirting, skirtingOnly: wallSkirtingOnly,
                                            insulationRemoval: wallInsulation && !wallSkirtingOnly } : {}),
             ...(cat.id === "containment" ? { containMethod } : {}) };   // v7.8 item 6
-      setShapes((a) => [...a, s]);
-      drag.current = { mode: "new", id: s.id, sx: pt.x, sy: pt.y };
+      if (areaMode === "poly") {   // point by point: a many-sided area, or a chain of wall lines
+        const { x: _x, y: _y, w: _w, h: _h, x1: _x1, y1: _y1, x2: _x2, y2: _y2, ...base } = s;
+        setPolyDraft(I.polyBegin(env(), base, pt, mods, { chain: cat.kind !== "fill" }));
+        return;
+      }
+      startGesture(I.beginDraw(env(), s, pt, mods), pt);
       return;
     }
     // v7.0 item 8 — place an equipment marker: one click, fixed size, room = active room.
     // Placement immediately starts a move-drag so a slightly-off click can be corrected in the
     // same gesture; drymatic markers start with heat mats UNSET (flagged, never defaulted).
     if (tool === "marker") {
-      pushUndo();
       const kind = markerKindById(activeMarkerKind);
       const m = { id: nid(), kind: kind.id, room: activeRoom, floorId: activeFloor, x: pt.x, y: pt.y,
                   ...(kind.hasHeatMats ? { heatMatsM2: "" } : {}) };
-      setMarkers((a) => [...a, m]);
-      setSelMarkerId(m.id); setSelId(null);
-      drag.current = { mode: "marker-move", id: m.id, sx: pt.x, sy: pt.y, orig: { ...m } };
+      startGesture(I.beginPlace(env(), m, pt), pt);
       return;
     }
     // v7.11 — eraser box: drag to add a box (even starting over another one); a plain click on a box removes it
@@ -574,41 +595,31 @@ export default function App() {
   };
 
   const onPointerMove = (e) => {
-    const d = drag.current; if (!d) return;
+    if (!img || !innerRef.current) return;
+    if (e.pointerType === "touch" && pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const d = drag.current;
+    if (d?.mode === "pinch") {
+      if (pointers.current.size < 2) return;
+      // zoom about where the fingers started, then carry the plan with them
+      const n = pinchNow(), r = wrapRef.current.getBoundingClientRect();
+      const v = I.zoomAt({ zoom: d.zoom, pan: d.pan }, d.cx - r.left, d.cy - r.top, d.zoom * n.d / d.d);
+      setZoom(v.zoom); setPan({ x: v.pan.x + n.cx - d.cx, y: v.pan.y + n.cy - d.cy });
+      return;
+    }
+    if (gesture.current) {
+      const r = I.updateGesture(gesture.current.g, env(), toImg(e), modsOf(e));
+      gesture.current.g = r.g; showGesture(r);
+      return;
+    }
+    if (!d) {
+      if (polyDraft) { setPolyDraft(I.polyHover(polyDraft, env(), toImg(e), modsOf(e))); return; }
+      if (tool === "select" && e.pointerType !== "touch") { const c = I.hoverCursor(env(), toImg(e)); if (c !== hover) setHover(c); }
+      return;
+    }
     if (d.mode === "pan") { setPan({ x: d.p.x + e.clientX - d.sx, y: d.p.y + e.clientY - d.sy }); return; }
     const pt = toImg(e);
-    const axis = (p1, p) => e.shiftKey
-      ? (Math.abs(p.x - p1.x) > Math.abs(p.y - p1.y) ? { x: p.x, y: p1.y } : { x: p1.x, y: p.y })
-      : p;
-    if (d.mode === "new") {
-      setShapes((a) => a.map((s) => {
-        if (s.id !== d.id) return s;
-        if (s.type === "rect") return { ...s, x: Math.min(d.sx, pt.x), y: Math.min(d.sy, pt.y), w: Math.abs(pt.x - d.sx), h: Math.abs(pt.y - d.sy) };
-        const p2 = axis({ x: s.x1, y: s.y1 }, pt);
-        return { ...s, x2: p2.x, y2: p2.y };
-      }));
-    } else if (d.mode === "move") {
-      const dx = pt.x - d.sx, dy = pt.y - d.sy, o = d.orig;
-      setShapes((a) => a.map((s) => s.id !== d.id ? s :
-        s.type === "rect" ? { ...s, x: o.x + dx, y: o.y + dy }
-                          : { ...s, x1: o.x1 + dx, y1: o.y1 + dy, x2: o.x2 + dx, y2: o.y2 + dy }));
-    } else if (d.mode === "marker-move") {
-      const dx = pt.x - d.sx, dy = pt.y - d.sy, o = d.orig;
-      setMarkers((a) => a.map((m) => m.id !== d.id ? m : { ...m, x: o.x + dx, y: o.y + dy }));
-    } else if (d.mode === "handle") {
-      setShapes((a) => a.map((s) => {
-        if (s.id !== d.id) return s;
-        if (s.type === "rect") {
-          const x2 = s.x + s.w, y2 = s.y + s.h;
-          if (d.h === 0) return norm(pt.x, pt.y, x2, y2, s);
-          if (d.h === 1) return norm(s.x, pt.y, pt.x, y2, s);
-          if (d.h === 2) return norm(pt.x, s.y, x2, pt.y, s);
-          return norm(s.x, s.y, pt.x, pt.y, s);
-        }
-        const p = d.h === 0 ? axis({ x: s.x2, y: s.y2 }, pt) : axis({ x: s.x1, y: s.y1 }, pt);
-        return d.h === 0 ? { ...s, x1: p.x, y1: p.y } : { ...s, x2: p.x, y2: p.y };
-      }));
-    } else if (d.mode === "cal") {
+    const axis = (p1, p) => (e.shiftKey ? I.constrainAngle(p1, p) : p);
+    if (d.mode === "cal") {
       setCalLine((c) => { const p = axis({ x: c.x1, y: c.y1 }, pt); return { ...c, x2: p.x, y2: p.y }; });
     } else if (d.mode === "erase") {
       setEraseDraft(norm(d.x0, d.y0, pt.x, pt.y, {}));
@@ -618,8 +629,24 @@ export default function App() {
   };
   const norm = (ax, ay, bx, by, s) => ({ ...s, x: Math.min(ax, bx), y: Math.min(ay, by), w: Math.abs(bx - ax), h: Math.abs(by - ay) });
 
-  const onPointerUp = () => {
-    const d = drag.current; drag.current = null;
+  const onPointerUp = (e) => {
+    pointers.current.delete(e.pointerId);
+    const d = drag.current;
+    if (d?.mode === "pinch") { if (pointers.current.size < 2) drag.current = null; return; }
+    if (gesture.current) {
+      const { g, pt } = gesture.current; gesture.current = null;
+      const r = I.endGesture(g, env(), { keep: (s) => keepDrawnShape(s, zoom) });   // v7.5 item 4
+      let sel = r.selection;
+      if (r.changed) setHistory((h) => I.histPush(h, r.undo));
+      // A plain click with a draw tool draws nothing, so it selects what is under it instead.
+      if (g.type === "draw" && !r.changed) { const hits = I.hitAll({ ...env(), shapes: r.shapes, markers: r.markers }, pt); sel = hits.length ? [hits[0]] : []; }
+      // Slides: one shape or marker per pick of the tool, then back to Select with it selected.
+      if ((g.type === "draw" || g.placed) && !drawLock && (r.changed || sel.length)) setTool("select");
+      showGesture({ shapes: r.shapes, markers: r.markers, selection: sel, guides: [], marquee: null });
+      return;
+    }
+    drag.current = null;
+    if (d?.mode === "pan") setPanning(false);
     if (d?.mode === "erase") {
       const b = eraseDraft; setEraseDraft(null);
       const moved = b && b.w * zoom > 4 && b.h * zoom > 4;
@@ -628,107 +655,175 @@ export default function App() {
         patchFloor(activeFloor, (f) => ({ eraseBoxes: [...(f.eraseBoxes || []), { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.w), h: Math.round(b.h), src: "manual" }] }));
       return;
     }
-    if (d?.mode === "new") {
-      // Decide keep/discard from the live drag geometry so the selection can be set outside
-      // the updater (updaters must stay pure).
-      const cur = shapes.find((s) => s.id === d.id);
-      const ok = keepDrawnShape(cur, zoom);   // v7.5 item 4
-      if (!ok) { setShapes((a) => a.filter((s) => s.id !== d.id)); setUndoStack((u) => u.slice(0, -1)); }
-      // v7.1 — a freshly drawn shape becomes the selection so its covering / height / zone can
-      // be set immediately. The draw tool stays active so consecutive shapes still work.
-      else { setSelId(d.id); setSelMarkerId(null); }
-    }
+  };
+  const onPointerCancel = (e) => {
+    pointers.current.delete(e.pointerId);
+    abortGesture();
+    if (drag.current?.mode === "pan") setPanning(false);
+    drag.current = null; setEraseDraft(null);
   };
 
-  // v7.1 — zoom about the viewport centre (buttons), same maths as the wheel handler
+  // ---------- view: zoom and scroll ----------
   const zoomAbout = (nz) => {
     const el = wrapRef.current; if (!el) return;
-    const z = Math.min(8, Math.max(0.05, nz));
-    const cx = el.clientWidth / 2, cy = el.clientHeight / 2;
-    setPan({ x: cx - (cx - pan.x) * (z / zoom), y: cy - (cy - pan.y) * (z / zoom) });
-    setZoom(z);
+    const v = I.zoomAt({ zoom, pan }, el.clientWidth / 2, el.clientHeight / 2, nz);
+    setZoom(v.zoom); setPan(v.pan);
   };
+  // v8.0 — Slides: the wheel scrolls the plan, Ctrl + wheel or a trackpad pinch zooms about the
+  // pointer (interact.WHEEL_ZOOMS switches back to wheel = zoom). Bound natively, non-passive, so
+  // Ctrl + wheel never reaches the browser's own page zoom.
   const onWheel = (e) => {
-    if (!img) return;
+    if (!img || view !== "editor") return;
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-    const nz = Math.min(8, Math.max(0.05, zoom * factor));
-    const r = wrapRef.current.getBoundingClientRect();
-    const cx = e.clientX - r.left, cy = e.clientY - r.top;
-    setPan({ x: cx - (cx - pan.x) * (nz / zoom), y: cy - (cy - pan.y) * (nz / zoom) });
-    setZoom(nz);
+    const a = I.wheelAction(e), el = wrapRef.current;
+    if (a.type === "pan") {
+      // the plan can be scrolled to any edge but never right out of sight
+      const keep = 80, w = img.w * zoom, h = img.h * zoom;
+      setPan((p) => ({ x: Math.min(el.clientWidth - keep, Math.max(keep - w, p.x + a.dx)), y: Math.min(el.clientHeight - keep, Math.max(keep - h, p.y + a.dy)) }));
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    const v = I.zoomAt({ zoom, pan }, e.clientX - r.left, e.clientY - r.top, zoom * a.factor);
+    setZoom(v.zoom); setPan(v.pan);
   };
-
   useEffect(() => {
-    const kd = (e) => {
-      if (e.code === "Space") spaceDown.current = true;
-      if ((e.key === "Delete" || e.key === "Backspace") && selId && !isTyping(e)) {
-        pushUndo(); setShapes((a) => a.filter((s) => s.id !== selId)); setSelId(null);
-      }
-      if ((e.key === "Delete" || e.key === "Backspace") && selMarkerId && !isTyping(e)) {
-        pushUndo(); setMarkers((a) => a.filter((m) => m.id !== selMarkerId)); setSelMarkerId(null);
-      }
-      // v7.1 — Escape: drop the selection and return to the Select tool
-      if (e.key === "Escape" && !isTyping(e)) { setSelId(null); setSelMarkerId(null); setMeasure(null); setTool("select"); }
-      // v7.8 item 1 (Jordan 27 Nov 2026) — S = Select / edit (selection kept), P = Pan
-      const kt = toolForKey(e);
-      if (kt) { e.preventDefault(); setTool(kt); }
-      // v7.1 — arrow keys nudge the selected shape/marker by 1 SCREEN px (Shift = 10)
-      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && (selId || selMarkerId) && !isTyping(e)) {
-        e.preventDefault();
-        const step = (e.shiftKey ? 10 : 1) / zoom;
-        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
-        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        pushUndo();
-        if (selId) setShapes((a) => a.map((s) => s.id !== selId ? s : s.type === "rect"
-          ? { ...s, x: s.x + dx, y: s.y + dy } : { ...s, x1: s.x1 + dx, y1: s.y1 + dy, x2: s.x2 + dx, y2: s.y2 + dy }));
-        if (selMarkerId) setMarkers((a) => a.map((m) => m.id !== selMarkerId ? m : { ...m, x: m.x + dx, y: m.y + dy }));
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === "z" && !isTyping(e)) {
-        setUndoStack((u) => {
-          if (!u.length) return u;
-          const prev = u[u.length - 1];
-          setShapes(prev.shapes);
-          if (prev.rooms) setRooms(prev.rooms);   // only room-mutating entries carry rooms (v7.1)
-          setMarkers(prev.markers ?? []);
-          setSelId(null); setSelMarkerId(null);   // the selection may be one of the items being restored/removed
-          return u.slice(0, -1);
-        });
-      }
-    };
-    const ku = (e) => { if (e.code === "Space") spaceDown.current = false; };
+    const el = wrapRef.current; if (!el) return;
+    const h = (e) => latest.current.onWheel(e);
+    el.addEventListener("wheel", h, { passive: false });
+    return () => el.removeEventListener("wheel", h);
+  }, [view]);
+
+  // ---------- editing commands (keyboard, toolbar and side panel all call these) ----------
+  const ptsAttr = (pts) => pts.map((q) => `${q.x},${q.y}`).join(" ");
+  const turnAttr = (s) => { const r = I.rotOf(s); if (!r) return undefined; const c = I.centerOf(s); return `rotate(${r} ${c.x} ${c.y})`; };
+  const selShapeIds = () => new Set(I.idsOf(selection, "s")), selMarkerIds = () => new Set(I.idsOf(selection, "m"));
+  const applySnapshot = (snap) => {
+    setShapes(snap.shapes); setMarkers(snap.markers ?? []);
+    if (snap.rooms) setRooms(snap.rooms);   // only room-mutating entries carry rooms (v7.1)
+    setSelection([]);                       // the selection may be one of the items restored or removed
+  };
+  const undo = () => { const u = I.histUndo(history, { shapes, markers, rooms }); if (u) { setHistory(u.history); applySnapshot(u.restore); } };
+  const redo = () => { const u = I.histRedo(history, { shapes, markers, rooms }); if (u) { setHistory(u.history); applySnapshot(u.restore); } };
+  // a half-placed shape does not survive a change of tool, category, floor or view
+  useEffect(() => { setPolyDraft(null); }, [tool, activeCat, activeFloor, areaMode, view]);
+  // v8.0 — a many-sided shape is done: one undo step, selected, and back to Select unless the tool is locked on
+  const finishPoly = (shape) => {
+    setPolyDraft(null);
+    if (!shape || !keepDrawnShape(shape, zoom)) return;
+    setHistory((h) => I.histPush(h, { shapes, markers }));
+    setShapes((a) => [...a, shape]);
+    setSelection([I.sKey(shape.id)]);
+    if (!drawLock) setTool("select");
+  };
+  // a chain of wall lines is done: each pair of points is its own ordinary line; one undo step for the run
+  const finishChain = (shape, closed) => {
+    setPolyDraft(null);
+    const lines = shape ? I.chainToLines(shape, closed, nid).filter((s) => keepDrawnShape(s, zoom)) : [];
+    if (!lines.length) return;
+    setHistory((h) => I.histPush(h, { shapes, markers }));
+    setShapes((a) => [...a, ...lines]);
+    setSelection(lines.map((s) => I.sKey(s.id)));
+    if (!drawLock) setTool("select");
+  };
+  const deleteSelection = () => {
+    if (!selection.length) return;
+    const ss = selShapeIds(), ms = selMarkerIds();
+    pushUndo();
+    if (ss.size) setShapes((a) => a.filter((s) => !ss.has(s.id)));
+    if (ms.size) setMarkers((a) => a.filter((m) => !ms.has(m.id)));
+    setSelection([]);
+  };
+  // Copies land on the floor on screen. A copy keeps its room when that room is on this floor;
+  // otherwise it takes the active room, except a roof-void shape, which is never put in an ordinary
+  // room by guesswork: it comes in unassigned and is flagged until a void room is picked.
+  const insertCopies = (srcShapes, srcMarkers, offsetPx) => {
+    const ss = srcShapes.filter((s) => catById(s.cat)), ms = srcMarkers.filter((m) => markerKindById(m.kind));
+    if (!ss.length && !ms.length) return;
+    const here = new Set(rooms.filter((r) => (r.floorId ?? activeFloor) === activeFloor).map((r) => r.id));
+    const roomFor = (it) => here.has(it.room) ? it.room : it.cat === "roof_void_decon" ? (resolvedRoofVoidRoom?.id ?? null) : activeRoom;
+    const c = I.cloneItems(ss, ms, nid, (it) => ({ floorId: activeFloor, room: roomFor(it) }));
+    const d = offsetPx / zoom;
+    const ns = c.shapes.map((s) => I.moveShape(s, d, d)), nm = c.markers.map((m) => ({ ...m, x: m.x + d, y: m.y + d }));
+    pushUndo();
+    setShapes((a) => [...a, ...ns]); setMarkers((a) => [...a, ...nm]);
+    setSelection([...ns.map((s) => I.sKey(s.id)), ...nm.map((m) => I.mKey(m.id))]);
+    setTool("select");
+  };
+  const selectedItems = () => { const ss = selShapeIds(), ms = selMarkerIds(); return [shapes.filter((s) => ss.has(s.id)), markers.filter((m) => ms.has(m.id))]; };
+  const duplicateSelection = () => insertCopies(...selectedItems(), 14);
+  const nudgeSelection = (dx, dy) => {
+    const ss = selShapeIds(), ms = selMarkerIds();
+    pushUndo();
+    if (ss.size) setShapes((a) => a.map((s) => ss.has(s.id) ? I.moveShape(s, dx, dy) : s));
+    if (ms.size) setMarkers((a) => a.map((m) => ms.has(m.id) ? { ...m, x: m.x + dx, y: m.y + dy } : m));
+  };
+  const modalOpen = requestOpen || instructionsOpen || !!exportModal || importOpen;
+  const onKeyDown = (e) => {
+    if (view !== "editor" || modalOpen || isTyping(e)) return;
+    const ctrl = e.ctrlKey || e.metaKey, k = String(e.key || "").toLowerCase();
+    if (e.code === "Space") {   // hold to pan; a focused button must not be "clicked" by it
+      spaceDown.current = true; setSpaceHeld(true); e.preventDefault();
+      if (e.target?.tagName === "BUTTON") e.target.blur();
+      return;
+    }
+    if (polyDraft) {   // v8.0 — while placing points: Esc drops the shape, Enter closes it, Backspace / Ctrl+Z takes the last point back
+      // a chain keeps the walls already placed on Esc or Enter; a half-drawn area is dropped on Esc
+      if (polyDraft.chain && (e.key === "Escape" || e.key === "Enter")) { e.preventDefault(); finishChain(I.polyFinish(polyDraft), false); return; }
+      if (e.key === "Escape") { setPolyDraft(null); return; }
+      if (e.key === "Enter") { e.preventDefault(); const sh = I.polyFinish(polyDraft); if (sh) finishPoly(sh); return; }
+      if (e.key === "Backspace" || e.key === "Delete" || (ctrl && k === "z")) { e.preventDefault(); setPolyDraft(I.polyBack(polyDraft)); return; }
+      return;
+    }
+    if (e.key === "Escape") {
+      if (!abortGesture()) { setSelection([]); setMeasure(null); setTool("select"); setDrawLock(false); }
+      return;
+    }
+    if (gesture.current) return;   // nothing edits mid-drag
+    if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelection(); return; }
+    if (ctrl && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+    if (ctrl && k === "y") { e.preventDefault(); redo(); return; }
+    if (ctrl && k === "a") { e.preventDefault(); setTool("select"); setSelection([...shapes.filter(liveShape).map((s) => I.sKey(s.id)), ...markers.filter(liveMarker).map((m) => I.mKey(m.id))]); return; }
+    if (ctrl && k === "d") { e.preventDefault(); duplicateSelection(); return; }
+    // arrow keys nudge the selection by 1 SCREEN px (Shift = 10)
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && selection.length) {
+      e.preventDefault();
+      const step = (e.shiftKey ? 10 : 1) / zoom;
+      nudgeSelection(e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0, e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0);
+      return;
+    }
+    // v7.8 item 1 (Jordan 27 Nov 2026) — S = Select / edit (selection kept), P = Pan
+    const kt = toolForKey(e);
+    if (kt) { e.preventDefault(); setTool(kt); }
+  };
+  const onKeyUp = (e) => { if (e.code === "Space") { spaceDown.current = false; setSpaceHeld(false); } };
+  // Ctrl+C / Ctrl+X. The shapes go onto the system clipboard as text, replacing whatever was there.
+  const onCopy = (e, cut = false) => {
+    if (view !== "editor" || modalOpen || isTyping(e) || !selection.length) return;
+    if (String(window.getSelection?.() || "")) return;   // text highlighted on the page: leave the browser's own copy alone
+    e.clipboardData?.setData("text/plain", I.clipText(...selectedItems()));
+    e.preventDefault();
+    pasteN.current = 0;
+    if (cut) deleteSelection();
+  };
+  useEffect(() => {
+    const kd = (e) => latest.current.onKeyDown(e), ku = (e) => latest.current.onKeyUp(e);
+    const cp = (e) => latest.current.onCopy(e), ct = (e) => latest.current.onCopy(e, true);
+    const off = () => latest.current.onKeyUp({ code: "Space" });   // Alt-Tab away with Space down
     window.addEventListener("keydown", kd); window.addEventListener("keyup", ku);
-    return () => { window.removeEventListener("keydown", kd); window.removeEventListener("keyup", ku); };
-  }, [selId, selMarkerId, pushUndo, zoom]);
+    window.addEventListener("copy", cp); window.addEventListener("cut", ct); window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("keydown", kd); window.removeEventListener("keyup", ku);
+      window.removeEventListener("copy", cp); window.removeEventListener("cut", ct); window.removeEventListener("blur", off);
+    };
+  }, []);
   const isTyping = (e) => isTypingTarget(e.target);
 
-  // hit tests
   // v7.3 — marker size in IMAGE px from the floor's scale (fixed real-world footprint), with a
   // screen-px floor so a far-zoomed-out marker is still visible and clickable.
   const markerSizePx = (m) => {
     const sc = scaleOf(m);
     const planPx = sc ? markerSizeM / sc : MARKER_FALLBACK_PX;
     return Math.max(planPx, MARKER_MIN_SCREEN_PX / zoom);
-  };
-  const hitMarker = (m, p) => Math.hypot(p.x - m.x, p.y - m.y) < markerSizePx(m) / 2 + 4 / zoom;
-  const hitShape = (s, p) => {
-    const t = 6 / zoom;
-    if (s.type === "rect") return p.x >= s.x - t && p.x <= s.x + s.w + t && p.y >= s.y - t && p.y <= s.y + s.h + t;
-    return distToSeg(p, s) < t + 4 / zoom;
-  };
-  const distToSeg = (p, s) => {
-    const dx = s.x2 - s.x1, dy = s.y2 - s.y1, l2 = dx * dx + dy * dy;
-    if (!l2) return Math.hypot(p.x - s.x1, p.y - s.y1);
-    let t = ((p.x - s.x1) * dx + (p.y - s.y1) * dy) / l2; t = Math.max(0, Math.min(1, t));
-    return Math.hypot(p.x - (s.x1 + t * dx), p.y - (s.y1 + t * dy));
-  };
-  const handlesOf = (s) => s.type === "rect"
-    ? [{ x: s.x, y: s.y }, { x: s.x + s.w, y: s.y }, { x: s.x, y: s.y + s.h }, { x: s.x + s.w, y: s.y + s.h }]
-    : [{ x: s.x1, y: s.y1 }, { x: s.x2, y: s.y2 }];
-  const hitHandle = (s, p) => {
-    const hs = handlesOf(s), t = 8 / zoom;
-    for (let i = 0; i < hs.length; i++) if (Math.hypot(p.x - hs[i].x, p.y - hs[i].y) < t) return i;
-    return null;
   };
 
   // ---------- calibration ----------
@@ -924,10 +1019,17 @@ export default function App() {
       for (const s of fShapes) {
         const c = catById(s.cat); if (!c) continue;
         if (s.type === "rect") {
+          const turned = I.rotOf(s);   // v8.0 — a turned rect is drawn turned about its own centre
+          if (turned) { const ctr = I.centerOf(s); g.save(); g.translate(ctr.x, ctr.y); g.rotate(turned * Math.PI / 180); g.translate(-ctr.x, -ctr.y); }
           g.fillStyle = hexToRgba(c.color, FILL_OPACITY);
           g.fillRect(s.x, s.y, s.w, s.h);
           g.strokeStyle = c.color; g.lineWidth = Math.max(1.5, fs / 9); g.setLineDash([]);
           g.strokeRect(s.x, s.y, s.w, s.h);
+          if (turned) g.restore();
+        } else if (s.type === "poly") {   // v8.0
+          g.beginPath(); s.pts.forEach((q, i) => (i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y))); g.closePath();
+          g.fillStyle = hexToRgba(c.color, FILL_OPACITY); g.fill();
+          g.strokeStyle = c.color; g.lineWidth = Math.max(1.5, fs / 9); g.setLineDash([]); g.lineJoin = "miter"; g.stroke();
         } else {
           g.strokeStyle = c.color; g.lineWidth = Math.max(3, fs / 4); g.lineCap = "round";
           // v7.8 item 6 — a tape seal draws dotted, so it reads apart from a zip wall
@@ -1150,8 +1252,8 @@ export default function App() {
       setJobId(id); setJobName(mig.jobName); setRooms(mig.rooms);
       setActiveRoom(mig.rooms.find((r) => r.floorId === af)?.id ?? null);
       setShapes(mig.shapes); setFloors(mig.floors); setActiveFloor(af);
-      setMarkers(mig.markers); setSelMarkerId(null);
-      setSelId(null); setUndoStack([]);
+      setMarkers(mig.markers);
+      setSelection([]); setHistory(I.emptyHistory);
       setProperty(mig.property);
       setHiddenCats(new Set()); setHiddenRooms(new Set());
       idRef.current = Math.max(1, ...shapes.map((s) => s.id + 1), ...(d.rooms || []).map((x) => x.id + 1), ...(d.markers || []).map((m) => m.id + 1));
@@ -1262,7 +1364,7 @@ export default function App() {
     const rMk = markers.filter((m) => m.room === id);   // equipment markers go with the room
     let msg = `Delete room "${r.name || "(unnamed)"}"?`;
     if (rs.length || rMk.length) {
-      const area = rs.reduce((a, s) => a + (s.type === "rect" ? (qtyOf(s) || 0) : 0), 0);
+      const area = rs.reduce((a, s) => a + (isArea(s) ? (qtyOf(s) || 0) : 0), 0);
       const lines = rs.filter((s) => s.type === "line").length;
       const parts = [];
       if (rs.length) parts.push(`${rs.length} shape${rs.length === 1 ? "" : "s"}`);
@@ -1277,8 +1379,8 @@ export default function App() {
     setMarkers((a) => a.filter((m) => m.room !== id));
     setRooms((a) => a.filter((x) => x.id !== id));
     if (activeRoom === id) setActiveRoom(rooms.find((x) => x.id !== id && x.floorId === activeFloor)?.id ?? null);
-    if (selMarkerId != null && rMk.some((m) => m.id === selMarkerId)) setSelMarkerId(null);
-    if (selId != null && rs.some((s) => s.id === selId)) setSelId(null);
+    const gone = new Set([...rs.map((s) => I.sKey(s.id)), ...rMk.map((m) => I.mKey(m.id))]);
+    setSelection((sel) => sel.filter((k) => !gone.has(k)));
     if (roofVoidTarget === id) setRoofVoidTarget(null);
   };
 
@@ -1315,7 +1417,7 @@ export default function App() {
     <>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Condition 2 (blue):</strong> C2 zone total = gross floor + ceiling + walls of the drawn zone. Do NOT try to exclude strip-out areas from the zone — stripped surfaces are subtracted automatically (the app nets them out of the exported C2 figure; the pricing engine asserts that netted figure, prices strip areas at strip rates and only the REMAINDER at decon rates). Drawing around strip areas double-nets and under-prices the decon. Part-room zones are fine.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Spot cuts:</strong> draw the ACTUAL cutout area (incl. your strip-past-contamination allowance) — quantities price what you draw.</div>
-      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Selecting:</strong> click again on overlapping shapes (same spot) to select the one underneath — cycles through the stack. Shift = straight lines · Del = delete selected · Ctrl+Z = undo · scroll = zoom · space-drag = pan.</div>
+      <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Editing:</strong> works like Google Slides. Click to select, Shift-click or drag a box for several, drag to move, drag a handle to resize, drag the round handle to turn a shape. To draw a many-sided area, pick the point-by-point button on the canvas toolbar, click each corner, and click the first point again to close it (Enter also closes, Backspace takes a point back). Wall strip and containment lines work the same way in that mode: each click after the first lays one line from the previous point, and Enter, Esc or a double-click ends the run. Click the same spot again to reach a shape underneath. Edges snap to nearby shapes (hold Alt to stop that). Shift = straight lines and moves · Ctrl-drag or Ctrl+D = copy · Ctrl+C / X / V · Del · Ctrl+Z / Ctrl+Y · arrows nudge. Double-click a scope category to keep drawing until Esc. The wheel scrolls the plan, Ctrl + wheel or a pinch zooms, space-drag pans.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floor strip:</strong> every floor-strip shape needs its floor covering selected — the strip rate depends on it and the export hard-errors without it.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Equipment:</strong> place icon markers on the plan (section 3), tagged to the active room — counts export per room. Drymatic markers also need heat mats m². Days are entered once, in Property scope.</div>
       <div style={st.meta}><strong style={{ color: "#1b1e24" }}>Floors:</strong> each floor has its OWN plan image and calibration. Labels are yours — the app never names a floor. Roof-void shapes bind to a roof void room; a ceiling void between storeys is scoped with strip-ceiling + its insulation option.</div>
@@ -1330,7 +1432,7 @@ export default function App() {
     const selShape = shapes.find((s) => s.id === selId);
     const selMk = markers.find((m) => m.id === selMarkerId);
     const selection = selShape ? `shape id ${selShape.id} (${catById(selShape.cat)?.label || selShape.cat})`
-      : selMk ? `marker id ${selMk.id} (${markerKindById(selMk.kind)?.label || selMk.kind})` : "";
+      : selMk ? `marker id ${selMk.id} (${markerKindById(selMk.kind)?.label || selMk.kind})` : selection.length > 1 ? `${selection.length} items` : "";
     const { filename, content } = buildChangeRequest({
       text: requestText, appVersion: APP_VERSION, buildDate: BUILD_DATE, jobName,
       floor: activeFloorRec?.name || "", room: rooms.find((r) => r.id === activeRoom)?.name || "", selection,
@@ -1416,7 +1518,7 @@ export default function App() {
   // synchronously (flushSync). A handler that READS job state is then invoked through fresh(), which
   // runs the version of that handler from the render that already holds the committed values —
   // calling the old closure after the flush would read the pre-commit state and race the debounce.
-  latest.current = { exportQuantities, exportProject, exportScopeImage, exportScopeImagesPerOverlay, switchFloor, persistMeta };
+  latest.current = { exportQuantities, exportProject, exportScopeImage, exportScopeImagesPerOverlay, switchFloor, persistMeta, onWheel, onKeyDown, onKeyUp, onCopy };
   latest.current.claudeJob = view === "editor" && !busy && loadedRef.current ? {
     id: jobId, projectText, quantitiesText, renderFloor: renderFloorForClaude,
     floors: floors.map((f) => ({ id: f.id, name: f.name || "", hasMarkup: shapes.some((s) => (s.floorId ?? f.id) === f.id) || markers.some((m) => (m.floorId ?? f.id) === f.id) })),
@@ -1677,11 +1779,11 @@ export default function App() {
             <>
               <div style={st.chips}>
                 {LEFT_BAR_CATS.map((c) => (
-                  <button key={c.id} style={chip(c, tool === "draw" && activeCat === c.id)}
-                    onClick={() => { setActiveCat(c.id); setTool("draw"); }} disabled={!img}>
+                  <button key={c.id} style={chip(c, tool === "draw" && activeCat === c.id, drawLock)} title="Double-click to keep drawing"
+                    data-cat={c.id} onClick={() => { setActiveCat(c.id); setTool("draw"); setDrawLock(false); }} onDoubleClick={() => setDrawLock(true)} disabled={!img}>
                     <span style={{ ...st.swatch, background: c.color, opacity: (c.kind === "fill" ? 0.8 : 1) * (hiddenCats.has(c.id) ? 0.35 : 1), height: c.kind === "line" ? 3 : 12 }} />
                     <span style={{ opacity: hiddenCats.has(c.id) ? 0.5 : 1 }}>{c.label}</span>
-                    <span onClick={(e) => { e.stopPropagation(); toggleHiddenCat(c.id); }} title="Toggle visibility on canvas"
+                    <span onClick={(e) => { e.stopPropagation(); toggleHiddenCat(c.id); }} onDoubleClick={(e) => e.stopPropagation()} title="Toggle visibility on canvas"
                       style={{ marginLeft: 2, opacity: hiddenCats.has(c.id) ? 1 : 0.5, cursor: "pointer" }}>👁</span>
                   </button>
                 ))}
@@ -1804,22 +1906,36 @@ export default function App() {
               </div>
               <div style={st.chips}>
                 {MARKER_KINDS.map((k) => (
-                  <button key={k.id} style={chip({ color: "#5b6270" }, tool === "marker" && activeMarkerKind === k.id)}
-                    onClick={() => { setActiveMarkerKind(k.id); setTool("marker"); }} disabled={!img}
+                  <button key={k.id} style={chip({ color: "#5b6270" }, tool === "marker" && activeMarkerKind === k.id, drawLock)}
+                    data-marker={k.id} onClick={() => { setActiveMarkerKind(k.id); setTool("marker"); setDrawLock(false); }} onDoubleClick={() => setDrawLock(true)} disabled={!img}
                     title={k.label}>
                     <img src={k.icon} alt="" style={{ width: 16, height: 16 }} />
                     <span>{k.label}</span>
                   </button>
                 ))}
               </div>
-              <div style={st.row}>
-                <button style={btn(tool === "select")} onClick={() => setTool("select")} title="S">Select / edit</button>
-                <button style={btn(tool === "pan")} onClick={() => setTool("pan")} title="P">Pan</button>
-                <button style={btn(false)} onClick={showAll}>Show all</button>
-              </div>
-              {/* v7.0 item 6 — the long instruction text moved to the Instructions section +
-                  first-open modal; only the always-useful keyboard line stays here. */}
-              <div style={st.meta}>S select · P pan · Shift = straight lines · Del = delete selected · Ctrl+Z = undo · scroll = zoom · space-drag = pan</div>
+              {/* v8.0 — Select, Pan, Undo and Redo live on the canvas toolbar; the shortcut list is under Instructions */}
+              {(hiddenCats.size > 0 || hiddenRooms.size > 0) && <button style={btn(false)} onClick={showAll}>Show all</button>}
+              {selection.length > 1 && (
+                <div style={st.selBox} data-testid="multi-selection">
+                  <div style={st.meta}>{selection.length} selected</div>
+                  <div style={st.row}>
+                    <select style={{ ...st.selectEl, flex: 1 }} value="" data-testid="multi-room"
+                      onChange={(e) => {
+                        if (!e.target.value) return;
+                        const v = e.target.value === "none" ? null : Number(e.target.value), ss = selShapeIds(), ms = selMarkerIds();
+                        pushUndo();
+                        setShapes((a) => a.map((s) => ss.has(s.id) ? { ...s, room: v } : s));
+                        setMarkers((a) => a.map((m) => ms.has(m.id) ? { ...m, room: v } : m));
+                      }}>
+                      <option value="">Move to room…</option>
+                      <option value="none">Unassigned</option>
+                      {rooms.filter((r) => (r.floorId ?? activeFloor) === activeFloor).map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                    </select>
+                    <button style={btn(false)} onClick={deleteSelection}>Delete</button>
+                  </div>
+                </div>
+              )}
               {sel && (
                 <div style={st.selBox}>
                   <div style={st.meta}>Selected: {catById(sel.cat).label} — {shapeLabel(sel)}</div>
@@ -1935,7 +2051,7 @@ export default function App() {
                     );
                   })()}
                   {/* v7.9 item 15b — a contingent strip on a wall is full height (long side x room CH) */}
-                  {sel.cat === "contingent" && sel.type === "rect" && (
+                  {sel.cat === "contingent" && isArea(sel) && (
                     <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5 }}>
                       <input type="checkbox" data-testid="cont-on-wall" checked={!!sel.onWall}
                         onChange={(e) => { pushUndo(); const v = e.target.checked; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, onWall: v } : s)); }} /> On wall (full height)
@@ -2037,8 +2153,8 @@ export default function App() {
               <div style={st.meta}>Click the plan to place — tagged to the active room. Never counted or priced.</div>
               <div style={st.chips} data-testid="findings-chips">
                 {FINDING_KINDS.map((k) => (
-                  <button key={k.id} style={chip({ color: "#5b6270" }, tool === "marker" && activeMarkerKind === k.id)}
-                    onClick={() => { setActiveMarkerKind(k.id); setTool("marker"); }} disabled={!img}
+                  <button key={k.id} style={chip({ color: "#5b6270" }, tool === "marker" && activeMarkerKind === k.id, drawLock)}
+                    data-marker={k.id} onClick={() => { setActiveMarkerKind(k.id); setTool("marker"); setDrawLock(false); }} onDoubleClick={() => setDrawLock(true)} disabled={!img}
                     title={k.label}>
                     <img src={k.icon} alt="" style={{ width: 16, height: 16 }} />
                     <span>{k.label}</span>
@@ -2312,8 +2428,10 @@ export default function App() {
         </div>
       </div>
 
-      <div ref={wrapRef} data-testid="canvas-wrap" style={st.canvasWrap} onWheel={onWheel}
-        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+      <div ref={wrapRef} data-testid="canvas-wrap" data-tool={tool}
+        style={{ ...st.canvasWrap, cursor: !img ? "default" : panning ? "grabbing" : (tool === "pan" || spaceHeld) ? "grab" : tool === "select" ? hover : "crosshair" }}
+        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerCancel}
+        onContextMenu={(e) => { if (img) e.preventDefault(); }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => { e.preventDefault(); loadImageFile(e.dataTransfer.files[0]); }}>
         {!img && <div style={st.empty}>Paste (Ctrl+V) or drop a floor plan image here</div>}
@@ -2324,13 +2442,16 @@ export default function App() {
               {/* only the ACTIVE floor's shapes — coordinates are in that floor's plan pixel space */}
               {shapes.filter((s) => (s.floorId ?? activeFloor) === activeFloor && !hiddenCats.has(s.cat) && !hiddenRooms.has(s.room)).map((s) => {
                 const c = catById(s.cat);
-                const isSel = s.id === selId;
+                const isSel = selection.includes(I.sKey(s.id));
                 const dim = isolate && activeRoom != null && s.room !== activeRoom;   // v7.1 isolate (cosmetic)
                 return (
                   <g key={s.id} opacity={dim ? 0.15 : 1}>
                     {s.type === "rect" ? (
-                      <rect x={s.x} y={s.y} width={s.w} height={s.h}
+                      <rect x={s.x} y={s.y} width={s.w} height={s.h} transform={turnAttr(s)}
                         fill={c.color} fillOpacity={FILL_OPACITY}
+                        stroke={c.color} strokeWidth={(isSel ? 2.5 : 1.2) / zoom} />
+                    ) : s.type === "poly" ? (
+                      <polygon points={ptsAttr(s.pts)} fill={c.color} fillOpacity={FILL_OPACITY}
                         stroke={c.color} strokeWidth={(isSel ? 2.5 : 1.2) / zoom} />
                     ) : (
                       <line x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2}
@@ -2343,16 +2464,13 @@ export default function App() {
                         strokeDasharray={`${4 / zoom} ${3 / zoom}`} style={{ pointerEvents: "none" }} />
                     )}
                     {scale && (
-                      <text x={s.type === "rect" ? s.x + s.w / 2 : (s.x1 + s.x2) / 2}
-                        y={s.type === "rect" ? s.y + s.h / 2 : (s.y1 + s.y2) / 2 - 5 / zoom}
+                      <text x={I.labelPoint(s).x}
+                        y={I.labelPoint(s).y - (s.type === "line" ? 5 / zoom : 0)}
                         fontSize={labelFs} textAnchor="middle" fill="#111" stroke="#fff" strokeWidth={2.5 / zoom} paintOrder="stroke"
                         style={{ pointerEvents: "none", fontFamily: "ui-monospace, monospace" }}>
                         {shapeLabel(s)}
                       </text>
                     )}
-                    {isSel && handlesOf(s).map((h, i) => (
-                      <circle key={i} cx={h.x} cy={h.y} r={5 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={2 / zoom} />
-                    ))}
                   </g>
                 );
               })}
@@ -2361,7 +2479,7 @@ export default function App() {
               {markers.filter((m) => (m.floorId ?? activeFloor) === activeFloor && !hiddenRooms.has(m.room)).map((m) => {
                 const kind = markerKindById(m.kind); if (!kind) return null;
                 const ms = markerSizePx(m);
-                const isSel = m.id === selMarkerId;
+                const isSel = selection.includes(I.mKey(m.id));
                 const dim = isolate && activeRoom != null && m.room !== activeRoom;
                 const mRoom = rooms.find((r) => r.id === m.room);
                 return (
@@ -2394,11 +2512,64 @@ export default function App() {
                   </text>
                 </g>
               )}
+              {/* v8.0 — the selection, above every shape and marker so it is never covered */}
+              <g style={{ pointerEvents: "none" }} data-testid="selection-overlay">
+                {shapes.filter((s) => selection.includes(I.sKey(s.id)) && liveShape(s)).map((s) => s.type === "rect"
+                  ? <rect key={`so-${s.id}`} x={s.x} y={s.y} width={s.w} height={s.h} transform={turnAttr(s)} fill="none" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                  : s.type === "poly" ? <polygon key={`so-${s.id}`} points={ptsAttr(s.pts)} fill="none" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                  : <line key={`so-${s.id}`} x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2} stroke="#2f6df6" strokeWidth={1.5 / zoom} />)}
+                {sel && liveShape(sel) && I.handlesOf(sel, zoom).map((h) => h.id === "rot"
+                  ? <g key={h.id}>
+                      <line x1={h.sx} y1={h.sy} x2={h.x} y2={h.y} stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                      <circle data-handle="rot" cx={h.x} cy={h.y} r={5 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                    </g>
+                  : sel.type === "rect"
+                  ? <rect key={h.id} transform={I.rotOf(sel) ? `rotate(${I.rotOf(sel)} ${h.x} ${h.y})` : undefined} data-handle={h.id} x={h.x - 4 / zoom} y={h.y - 4 / zoom} width={8 / zoom} height={8 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />
+                  : <circle key={h.id} data-handle={h.id} cx={h.x} cy={h.y} r={5 / zoom} fill="#fff" stroke="#2f6df6" strokeWidth={1.5 / zoom} />)}
+                {polyDraft && (() => {   // v8.0 — the outline so far, the edge to the pointer, and the first point to click to close
+                  const dp = polyDraft.shape.pts, col = polyDraft.ok ? (catById(polyDraft.shape.cat)?.color || "#2f6df6") : "#9aa1ab";
+                  return (
+                    <g data-testid="poly-draft">
+                      <polyline points={ptsAttr([...dp, polyDraft.at])} fill="none" stroke={col} strokeWidth={2 / zoom} strokeDasharray={polyDraft.ok ? undefined : `${4 / zoom} ${3 / zoom}`} />
+                      {dp.map((q, i) => <circle key={i} cx={q.x} cy={q.y} r={(i === 0 && polyDraft.closing ? 7 : 4) / zoom} fill={i === 0 && polyDraft.closing ? col : "#fff"} stroke={col} strokeWidth={1.5 / zoom} />)}
+                    </g>
+                  );
+                })()}
+                {[...guides, ...(polyDraft?.guides || [])].map((gd, i) => "x" in gd
+                  ? <line key={`g-${i}`} x1={gd.x} y1={0} x2={gd.x} y2={img.h} stroke="#e6007a" strokeWidth={1 / zoom} />
+                  : <line key={`g-${i}`} x1={0} y1={gd.y} x2={img.w} y2={gd.y} stroke="#e6007a" strokeWidth={1 / zoom} />)}
+                {marquee && <rect x={marquee.x0} y={marquee.y0} width={marquee.x1 - marquee.x0} height={marquee.y1 - marquee.y0}
+                  fill="#2f6df6" fillOpacity={0.08} stroke="#2f6df6" strokeWidth={1 / zoom} />}
+              </g>
             </svg>
           </div>
         )}
         {img && (
-          <div style={{ ...st.zoomBadge, display: "flex", gap: 6, alignItems: "center", padding: "4px 6px" }}>
+          <div style={st.toolbar} data-testid="canvas-toolbar" onPointerDown={(e) => e.stopPropagation()}>
+            <button style={tbtn(tool === "select")} onClick={() => { setTool("select"); setDrawLock(false); }} title="Select (S)" aria-label="Select" data-testid="tool-select">
+              <svg width="16" height="16" viewBox="0 0 16 16"><path d="M3.5 2 12.5 7.4 8.4 8.6 6.6 13Z" fill="currentColor" /></svg>
+            </button>
+            <button style={tbtn(tool === "pan")} onClick={() => setTool("pan")} title="Pan (P, or hold Space)" aria-label="Pan" data-testid="tool-pan">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 2v12M2 8h12M8 2 6.2 3.8M8 2l1.8 1.8M8 14l-1.8-1.8M8 14l1.8-1.8M2 8l1.8-1.8M2 8l1.8 1.8M14 8l-1.8-1.8M14 8l-1.8 1.8" /></svg>
+            </button>
+            <span style={st.tsep} />
+            <button style={tbtn(areaMode === "rect")} onClick={() => setAreaMode("rect")} title="Draw by dragging: a rectangle or one line" aria-label="Drag to draw" data-testid="mode-rect">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2.5" y="4" width="11" height="8" /></svg>
+            </button>
+            <button style={tbtn(areaMode === "poly")} onClick={() => setAreaMode("poly")} title="Draw point by point: a many-sided area, or wall after wall" aria-label="Point by point" data-testid="mode-poly">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"><path d="M3 12.5 2.5 6 7 2.5l6 2.5.5 6-5 2.5Z" /></svg>
+            </button>
+            <span style={st.tsep} />
+            <button style={tbtn(false, !history.past.length)} onClick={undo} disabled={!history.past.length} title="Undo (Ctrl+Z)" aria-label="Undo" data-testid="undo">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M5.5 3 2.5 6l3 3M2.5 6h7a3.5 3.5 0 0 1 0 7H7" /></svg>
+            </button>
+            <button style={tbtn(false, !history.future.length)} onClick={redo} disabled={!history.future.length} title="Redo (Ctrl+Y)" aria-label="Redo" data-testid="redo">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M10.5 3l3 3-3 3M13.5 6h-7a3.5 3.5 0 0 0 0 7H9" /></svg>
+            </button>
+          </div>
+        )}
+        {img && (
+          <div style={{ ...st.zoomBadge, display: "flex", gap: 6, alignItems: "center", padding: "4px 6px", cursor: "default" }} onPointerDown={(e) => e.stopPropagation()}>
             <button style={{ ...btn(false), padding: "2px 8px" }} onClick={() => zoomAbout(zoom / 1.25)} title="Zoom out">−</button>
             <span style={{ minWidth: 42, textAlign: "center" }}>{Math.round(zoom * 100)}%</span>
             <button style={{ ...btn(false), padding: "2px 8px" }} onClick={() => zoomAbout(zoom * 1.25)} title="Zoom in">+</button>
@@ -2435,7 +2606,9 @@ const st = {
   qRoom: { display: "flex", flexDirection: "column", gap: 3, padding: "6px 0" },
   qLine: { display: "flex", gap: 7, alignItems: "center", fontSize: 12.5 },
   num: { fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12 },
-  canvasWrap: { flex: 1, position: "relative", overflow: "hidden", background: "#101216", touchAction: "none", cursor: "crosshair" },
+  canvasWrap: { flex: 1, position: "relative", overflow: "hidden", background: "#101216", touchAction: "none", userSelect: "none" },
+  toolbar: { position: "absolute", top: 10, left: 12, display: "flex", gap: 2, alignItems: "center", background: "#ffffff", border: "1px solid #d9dde3", borderRadius: 8, padding: 3, boxShadow: "0 1px 4px #0003", cursor: "default" },
+  tsep: { width: 1, height: 18, background: "#d9dde3", margin: "0 3px" },
   empty: { position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "#4a4f59", fontSize: 15 },
   zoomBadge: { position: "absolute", bottom: 10, right: 12, background: "#ffffffe6", border: "1px solid #d9dde3", borderRadius: 6, padding: "4px 10px", fontSize: 11.5, color: "#5b6270" },
   overlay: { position: "fixed", inset: 0, background: "#000a", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 },
@@ -2454,9 +2627,16 @@ const btn = (active) => ({
   border: `1px solid ${active ? "#2f6df6" : "#d9dde3"}`, borderRadius: 6,
   padding: "7px 10px", fontSize: 12.5, cursor: "pointer",
 });
-const chip = (c, active) => ({
+// `locked` (v8.0): the tool was double-clicked and stays on until Esc; shown as a solid ring
+const chip = (c, active, locked = false) => ({
   display: "flex", alignItems: "center", gap: 6,
   background: active ? "#e6eefc" : "#f4f6f8", color: "#1b1e24",
   border: `1px solid ${active ? c.color : "#d9dde3"}`, borderRadius: 6,
+  boxShadow: active && locked ? `0 0 0 2px ${c.color}` : "none",
   padding: "6px 8px", fontSize: 12, cursor: "pointer",
+});
+const tbtn = (active, disabled = false) => ({
+  width: 30, height: 28, display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
+  background: active ? "#2f6df6" : "transparent", color: active ? "#fff" : "#1b1e24", opacity: disabled ? 0.3 : 1,
+  border: "none", borderRadius: 6, cursor: disabled ? "default" : "pointer",
 });

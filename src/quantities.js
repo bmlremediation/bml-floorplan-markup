@@ -262,14 +262,33 @@ export function reexportFromProject(raw) {
 // minimum at all); every other type is discarded only when a dimension is under 1 SCREEN px at the
 // current zoom, which is exactly what a click produces.
 export const CLICK_GUARD_SCREEN_PX = 1;
+
+// ---------- area shapes (v8.0) ----------
+// An area is drawn either as a rect {x, y, w, h, rot?} or, point by point, as a closed many-sided
+// shape {type: "poly", pts: [{x, y}, ...]}. Everything that needs a size asks these helpers, so a
+// rect is computed with exactly the expressions it always was.
+export const isArea = (s) => s?.type === "rect" || s?.type === "poly";
+export const polyAreaPx = (pts) => { let a = 0; for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p.x * q.y - q.x * p.y; } return Math.abs(a) / 2; };
+export const polyPerimPx = (pts) => pts.reduce((a, p, i) => { const q = pts[(i + 1) % pts.length]; return a + Math.hypot(q.x - p.x, q.y - p.y); }, 0);
+export const areaPxOf = (s) => (s.type === "poly" ? polyAreaPx(s.pts) : s.w * s.h);
+export const perimPxOf = (s) => (s.type === "poly" ? polyPerimPx(s.pts) : 2 * (s.w + s.h));
+// the two plan dimensions: a rect's own sides; for a many-sided shape, the box it fits in
+export const sidesPxOf = (s) => {
+  if (s.type !== "poly") return [s.w, s.h];
+  const xs = s.pts.map((q) => q.x), ys = s.pts.map((q) => q.y);
+  return [Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
+};
+const outlineOf = (s) => (s.type === "poly" ? { pts: s.pts } : { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot });
+
 export const keepDrawnShape = (s, zoom) => {
   if (!s) return false;
+  if (s.type === "poly") return s.pts.length >= 3 && polyAreaPx(s.pts) > 0 && sidesPxOf(s).every((d) => d >= CLICK_GUARD_SCREEN_PX / zoom);
   if (s.type === "rect" && s.cat === "contingent") return s.w > 0 && s.h > 0;
   const min = CLICK_GUARD_SCREEN_PX / zoom;   // image px
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v7.12";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v8.0";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -296,14 +315,126 @@ export function snapRects(rects) {
   });
 }
 
+// ---------- turned rects (v8.0) ----------
+// A rect may carry `rot`, degrees clockwise about its own centre; {x, y, w, h} is the box before
+// the turn. Area and perimeter do not change when a whole drawing is turned, so:
+//   - no rect turned: the rects pass straight through, untouched (every job before v8.0);
+//   - every rect at the same angle, give or take quarter turns (an angled wing drawn at one angle):
+//     the group is turned back upright and the exact snapped union below runs as usual;
+//   - mixed angles: null, and the caller unions the real outlines (polyUnion below).
+export const ROT_SAME_DEG = 0.05;
+const rotOfRect = (r) => (Number.isFinite(r.rot) ? ((r.rot % 360) + 360) % 360 : 0);
+export function uprightRects(rects) {
+  if (rects.some((r) => r.pts)) return null;   // a many-sided shape in the group: union the real outlines
+  if (!rects.some((r) => rotOfRect(r))) return rects;
+  const mod90 = (a) => ((a % 90) + 90) % 90;
+  const th = mod90(rotOfRect(rects[0]));
+  const off = (r) => { const d = Math.abs(mod90(rotOfRect(r)) - th); return Math.min(d, 90 - d); };
+  if (rects.some((r) => off(r) > ROT_SAME_DEG)) return null;
+  const a = -th * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a);
+  return rects.map((r) => {
+    const quarter = Math.round((rotOfRect(r) - th) / 90) % 2 !== 0;
+    const w = quarter ? r.h : r.w, h = quarter ? r.w : r.h;
+    const cx0 = r.x + r.w / 2, cy0 = r.y + r.h / 2;
+    const cx = th ? cx0 * cs - cy0 * sn : cx0, cy = th ? cx0 * sn + cy0 * cs : cy0;
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  });
+}
+const cornersOfRect = (r) => {
+  const a = rotOfRect(r) * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a), cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  return [[-r.w / 2, -r.h / 2], [r.w / 2, -r.h / 2], [r.w / 2, r.h / 2], [-r.w / 2, r.h / 2]].map(([dx, dy]) => ({ x: cx + dx * cs - dy * sn, y: cy + dx * sn + dy * cs }));
+};
+// Union of rects at MIXED angles and of many-sided shapes (which may be concave), from their real outlines. Area is exact: the plane is cut into
+// horizontal strips at every corner and every crossing, and inside a strip no two edges cross, so
+// the covered width at the strip's middle times its height is the covered area. Perimeter keeps
+// each piece of each outline that is not inside another rect. Edges within SNAP_PX of each other
+// count as the same wall, as snapRects does for upright rects: two rects drawn to abut lose the
+// wall between them, and an edge two rects share on the outside is counted once.
+export function polyUnion(rects) {
+  const polys = rects.filter((r) => (r.pts ? r.pts.length >= 3 && polyAreaPx(r.pts) > 0 : r.w > 0 && r.h > 0)).map((r) => r.pts || cornersOfRect(r));
+  if (!polys.length) return { area: 0, perimeter: 0 };
+  const edges = polys.map((P) => P.map((a, k) => ({ a, b: P[(k + 1) % P.length] })));
+  const cross = (e, f) => {   // parameter along e where it crosses f, or null
+    const rx = e.b.x - e.a.x, ry = e.b.y - e.a.y, sx = f.b.x - f.a.x, sy = f.b.y - f.a.y, den = rx * sy - ry * sx;
+    if (Math.abs(den) < 1e-9) return null;
+    const t = ((f.a.x - e.a.x) * sy - (f.a.y - e.a.y) * sx) / den, u = ((f.a.x - e.a.x) * ry - (f.a.y - e.a.y) * rx) / den;
+    return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? t : null;
+  };
+  // ---- area ----
+  const ys = new Set(polys.flat().map((p) => p.y));
+  for (let i = 0; i < edges.length; i++) for (let j = i + 1; j < edges.length; j++)
+    for (const e of edges[i]) for (const f of edges[j]) { const t = cross(e, f); if (t != null) ys.add(e.a.y + t * (e.b.y - e.a.y)); }
+  const yl = [...ys].sort((a, b) => a - b);
+  let area = 0;
+  for (let k = 0; k < yl.length - 1; k++) {
+    const y0 = yl[k], y1 = yl[k + 1], ym = (y0 + y1) / 2;
+    if (y1 - y0 <= 0) continue;
+    const spans = [];
+    for (const E of edges) {
+      const xs = [];
+      for (const e of E) if ((e.a.y - ym) * (e.b.y - ym) < 0) xs.push(e.a.x + (ym - e.a.y) / (e.b.y - e.a.y) * (e.b.x - e.a.x));
+      xs.sort((a, b) => a - b);   // a concave outline crosses the strip more than twice: inside between each pair
+      for (let q = 0; q + 1 < xs.length; q += 2) spans.push([xs[q], xs[q + 1]]);
+    }
+    spans.sort((a, b) => a[0] - b[0]);
+    let covered = 0, end = -Infinity;
+    for (const [a, b] of spans) { if (b <= end) continue; covered += b - Math.max(a, end); end = b; }
+    area += covered * (y1 - y0);
+  }
+  // ---- perimeter ----
+  const tol = SNAP_PX;
+  const distToEdge = (p, e) => {
+    const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, ((p.x - e.a.x) * dx + (p.y - e.a.y) * dy) / l2)) : 0;
+    return Math.hypot(p.x - (e.a.x + t * dx), p.y - (e.a.y + t * dy));
+  };
+  const inside = (p, j) => { let c = false; for (const e of edges[j]) if ((e.a.y > p.y) !== (e.b.y > p.y) && p.x < e.a.x + (p.y - e.a.y) / (e.b.y - e.a.y) * (e.b.x - e.a.x)) c = !c; return c; };
+  const nearEdge = (p, j) => edges[j].some((e) => distToEdge(p, e) <= tol);
+  const signed = (P) => P.reduce((a, p, k) => { const q = P[(k + 1) % P.length]; return a + p.x * q.y - q.x * p.y; }, 0);
+  let perimeter = 0;
+  for (let i = 0; i < edges.length; i++) {
+    const turnsRight = signed(polys[i]) > 0;   // which side of each edge is outside
+    for (const e of edges[i]) {
+      const len = Math.hypot(e.b.x - e.a.x, e.b.y - e.a.y);
+      if (!len) continue;
+      const ux = (e.b.x - e.a.x) / len, uy = (e.b.y - e.a.y) / len;
+      const nx = turnsRight ? uy : -uy, ny = turnsRight ? -ux : ux;   // unit normal pointing OUT of shape i
+      const ts = [0, 1];
+      for (let j = 0; j < edges.length; j++) {
+        if (j === i) continue;
+        for (const f of edges[j]) { const t = cross(e, f); if (t != null) ts.push(t); }
+        // where another rect's corner sits on this edge, so an edge that runs alongside is split there
+        for (const q of polys[j]) { const t = ((q.x - e.a.x) * ux + (q.y - e.a.y) * uy) / len; if (t > 0 && t < 1 && distToEdge(q, e) <= tol) ts.push(t); }
+      }
+      ts.sort((a, b) => a - b);
+      for (let k = 0; k < ts.length - 1; k++) {
+        const t0 = ts[k], t1 = ts[k + 1];
+        if (t1 - t0 <= 1e-12) continue;
+        const tm = (t0 + t1) / 2, m = { x: e.a.x + tm * (e.b.x - e.a.x), y: e.a.y + tm * (e.b.y - e.a.y) };
+        const probe = { x: m.x + nx * 2 * tol, y: m.y + ny * 2 * tol };
+        let keep = true;
+        for (let j = 0; j < edges.length && keep; j++) {
+          if (j === i) continue;
+          if (nearEdge(m, j)) { if (inside(probe, j) || j < i) keep = false; }   // the same wall: gone if j lies beyond it, else counted once
+          else if (inside(m, j)) keep = false;
+        }
+        if (keep) perimeter += (t1 - t0) * len;
+      }
+    }
+  }
+  return { area, perimeter };
+}
+
 // ---------- rectangle union PERIMETER (v4.1 — geometry fix) ----------
 // The wall component of a room's surface is perimeter x height, NOT area x height. Summing
 // area*H treated the footprint number as if it were a perimeter, which is only true when
 // L*W == 2*(L+W) (a 4x4 m room). Small rooms were UNDER-read (1x1: -62%), large rooms
 // OVER-read (10x10: +49%). Exact for axis-aligned rects: compress coordinates, mark filled
 // cells, and count the boundary edges between a filled cell and empty space.
-export function unionPerimeterPx(rawRects) {
-  if (!rawRects.length) return 0;
+export function unionPerimeterPx(turnedRects) {
+  if (!turnedRects.length) return 0;
+  const rawRects = uprightRects(turnedRects);
+  if (!rawRects) return turnedRects.length === 1 && turnedRects[0].pts ? polyPerimPx(turnedRects[0].pts) : polyUnion(turnedRects).perimeter;
   const rects = snapRects(rawRects);
   const xs = [...new Set(rects.flatMap((r) => [r.x, r.x + r.w]))].sort((a, b) => a - b);
   const ys = [...new Set(rects.flatMap((r) => [r.y, r.y + r.h]))].sort((a, b) => a - b);
@@ -332,7 +463,9 @@ export function unionPerimeterPx(rawRects) {
 // Coordinate-compression sweep in raw px space (scale is uniform, so unioning in px then
 // squaring the scale afterward is equivalent and avoids per-rect conversions). Overlapping
 // C2 shapes must never have their overlap counted twice; abutting shapes sum exactly.
-export function unionAreaPx(rawRects) {
+export function unionAreaPx(turnedRects) {
+  const rawRects = uprightRects(turnedRects);
+  if (!rawRects) return turnedRects.length === 1 && turnedRects[0].pts ? polyAreaPx(turnedRects[0].pts) : polyUnion(turnedRects).area;
   const rects = snapRects(rawRects);   // v4.2 — same snapped geometry as the perimeter
   if (!rects.length) return 0;
   if (rects.length === 1) return rects[0].w * rects[0].h;
@@ -379,12 +512,19 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   // chosen in the app and computed BEFORE export.
   const cabHOf = (s) => parseFloat(s.cabH) || null;
   // v7.9 item 15b — the run of a contingent wall strip is the rect's LONG side (m)
-  const contWallLenOf = (s) => Math.max(Math.abs(s.w), Math.abs(s.h)) * (scaleOf(s) || 0);
-  const contThin = (s) => s.cat === "contingent" && s.type === "rect" && Math.min(Math.abs(s.w), Math.abs(s.h)) * (scaleOf(s) || 0) < CONT_THIN_M;      // null = not yet selected
+  const contWallLenOf = (s) => Math.max(...sidesPxOf(s).map(Math.abs)) * (scaleOf(s) || 0);
+  const contThin = (s) => s.cat === "contingent" && isArea(s) && Math.min(...sidesPxOf(s).map(Math.abs)) * (scaleOf(s) || 0) < CONT_THIN_M;
+  // v8.0 — the dimensions an export row and a working string show for one area shape. A rect is
+  // w × l as always; a many-sided shape has no two sides to multiply, so it shows its side count
+  // and area, and its row carries `sides` (w and l are then the box it fits in).
+  const isPoly = (s) => s.type === "poly";
+  const wlOf = (s, sc) => { const [a, b] = sidesPxOf(s); return { w: round2(a * sc), l: round2(b * sc), ...(isPoly(s) ? { sides: s.pts.length } : {}) }; };
+  const dimTxt = (s, sc) => (isPoly(s) ? `(${s.pts.length}-sided ${round2(areaPxOf(s) * sc * sc)} m²)` : `(${round2(s.w * sc)}×${round2(s.h * sc)})`);      // null = not yet selected
   const cabFaceOf = (s) => {
     const sc = scaleOf(s);
     if (!sc) return 0;
     const h = cabHOf(s); if (!h) return 0;               // unset height -> 0 + a hard validation flag
+    if (isPoly(s)) return perimPxOf(s) * sc * h + areaPxOf(s) * sc * sc;   // v8.0 — same rule on the real outline
     const Lm = s.w * sc, Wm = s.h * sc;
     // v4.1 (Jordan ruling 26 Jul): face = vertical wrap + TOP. The top is a real removed/cleaned
     // surface. Base is excluded (sits on the floor). Shelves, drawers and carcass divisions are
@@ -398,8 +538,8 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   const qtyOf = (s) => {
     const sc = scaleOf(s);
     if (!sc) return null;
-    if (s.type === "rect") {
-      const area = s.w * s.h * sc * sc;
+    if (isArea(s)) {
+      const area = areaPxOf(s) * sc * sc;
       if (s.cat === "cabinetry") return cabFaceOf(s);     // FACE m², not footprint
       // v7.9 item 15b (BMLJ00849) — a contingent strip ticked "On wall" is a FULL-HEIGHT wall area:
       // its long side x the room ceiling height, never its plan area. Explicit tick only, never inferred.
@@ -416,6 +556,11 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     if (s.cat === "containment") return `${fmt(lenOf(s))} m${containMethodOf(s) === "tape_seal" ? " tape seal" : ""}`;   // v7.5 item 5 — eyeball the > 1.5 m cut; v7.8 method
     if (s.cat === "wall_strip" && s.skirtingOnly) return `${fmt(lenOf(s))} m skirting`;
     const q = qtyOf(s);
+    if (isPoly(s)) {   // v8.0
+      if (s.cat === "cabinetry") return cabHOf(s) ? `${s.pts.length}-sided, h=${fmt(cabHOf(s), 2)} = ${fmt(q)} m² face` : `${s.pts.length}-sided — set height ⚠`;
+      if (s.cat === "contingent" && s.onWall) return `${fmt(contWallLenOf(s))}×${fmt(roomCH(s.room))} m wall = ${fmt(q)} m²`;
+      return `${s.pts.length}-sided = ${fmt(q)} m²${s.cat === "condition2" ? " fp" : ""}`;
+    }
     if (s.cat === "cabinetry") {
       const L = s.w * sc, W = s.h * sc, h = cabHOf(s);
       if (!h) return `${fmt(L)}×${fmt(W)} m — set height ⚠`;
@@ -490,7 +635,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // so "carpet_direct_stuck" is read as "Carpet/lino — direct stuck", never as carpet only.
         row.floorCovLabel = row.floorCovDetail ? (floorCovById(row.floorCovDetail)?.label ?? null) : null;
         row.floorStripShapes = fsShapes.map((s) => ({
-          w: round2(s.w * (scaleOf(s) || 0)), l: round2(s.h * (scaleOf(s) || 0)), m2: round2(qtyOf(s) || 0),
+          ...wlOf(s, scaleOf(s) || 0), m2: round2(qtyOf(s) || 0),
           floor_covering_detail: s.floorCov || null,
           floor_covering_label: s.floorCov ? (floorCovById(s.floorCov)?.label ?? null) : null,
         }));
@@ -566,7 +711,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       // raw footprints would double-count any overlap.
       const c2s = rs.filter((s) => s.cat === "condition2");
       const c2Shapes = c2s.map((s) => ({
-        s, w: round2(s.w * rowScale), l: round2(s.h * rowScale), m2: round2(s.w * s.h * rowScale * rowScale),
+        s, w: round2(sidesPxOf(s)[0] * rowScale), l: round2(sidesPxOf(s)[1] * rowScale), m2: round2(areaPxOf(s) * rowScale * rowScale), txt: dimTxt(s, rowScale),
         h_override: parseFloat(s.c2H) || null,
       }));
       const groups = new Map(); // effective height -> shape entries
@@ -579,7 +724,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       let c2Footprint = 0, c2Surface = 0, overlapNetted = false;
       const heightGroups = [];
       for (const [h, group] of groupEntries) {
-        const rects = group.map((g) => ({ x: g.s.x, y: g.s.y, w: g.s.w, h: g.s.h }));
+        const rects = group.map((g) => outlineOf(g.s));
         const sumFootprints = group.reduce((a, g) => a + g.m2, 0);
         const unionM2raw = unionAreaPx(rects) * rowScale * rowScale;
         const unionPerimM = unionPerimeterPx(rects) * rowScale;
@@ -604,17 +749,17 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       if (!c2Shapes.length) {
         c2Working = "no Condition 2 zone drawn";
       } else if (singleRoomGroup) {
-        c2Working = `${c2Shapes.map((cs2) => `(${cs2.w}×${cs2.l})`).join("+")}${overlapNetted ? " [overlap netted]" : ""} = ${round2(c2Footprint)} m² fp (union) → ×(2+${row.ch}H) = ${round2(c2Surface)} → −(${round2(c2Deduct)}) = ${round2(c2Net)}`;
+        c2Working = `${c2Shapes.map((cs2) => cs2.txt).join("+")}${overlapNetted ? " [overlap netted]" : ""} = ${round2(c2Footprint)} m² fp (union) → ×(2+${row.ch}H) = ${round2(c2Surface)} → −(${round2(c2Deduct)}) = ${round2(c2Net)}`;
       } else {
         const parts = groupEntries.map(([h, group]) => {
-          const label = group.length > 1 ? `[${group.map((g) => `(${g.w}×${g.l})`).join("+")}]` : `(${group[0].w}×${group[0].l})`;
-          const gFp = round2(unionAreaPx(group.map((g) => ({ x: g.s.x, y: g.s.y, w: g.s.w, h: g.s.h }))) * rowScale * rowScale);
+          const label = group.length > 1 ? `[${group.map((g) => g.txt).join("+")}]` : group[0].txt;
+          const gFp = round2(unionAreaPx(group.map((g) => outlineOf(g.s))) * rowScale * rowScale);
           return `${label} fp=${gFp} ×(2+${h}H) = ${round2(gFp * (2 + h))}`;
         });
         c2Working = `${parts.join(" + ")} → surface Σ = ${round2(c2Surface)} → −(${round2(c2Deduct)}) = ${round2(c2Net)}`;
       }
       row.c2 = {
-        shapes: c2Shapes.map(({ w, l, m2, h_override }) => ({ w, l, m2, h_override })),
+        shapes: c2Shapes.map(({ s, w, l, m2, h_override }) => ({ w, l, ...(isPoly(s) ? { sides: s.pts.length } : {}), m2, h_override })),
         footprint_m2: round2(c2Footprint), overlap_netted: overlapNetted,
         ceiling_height: row.ch, factor: singleRoomGroup ? `(2 + ${row.ch}H)` : "(2 + H) per shape group — see height_groups / working",
         height_groups: heightGroups,
@@ -648,9 +793,13 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       // D1.3 — cabinetry working (footprint -> perimeter x height -> face).
       const cabShapes = rs.filter((s) => s.cat === "cabinetry");
       row.cabMissingH = cabShapes.some((s) => !cabHOf(s));
-      row.cabFootprint = cabShapes.reduce((a, s) => a + s.w * s.h * rowScale * rowScale, 0);
+      row.cabFootprint = cabShapes.reduce((a, s) => a + areaPxOf(s) * rowScale * rowScale, 0);
       row.cabWorking = {
         shapes: cabShapes.map((s) => {
+          if (isPoly(s)) {   // v8.0 — the real outline: its perimeter wraps the face, its area is the top
+            const h = cabHOf(s), perimeter_m = round2(perimPxOf(s) * rowScale), top_m2 = round2(areaPxOf(s) * rowScale * rowScale);
+            return { ...wlOf(s, rowScale), perimeter_m, height_m: h, top_m2, face_m2: h ? round2(cabFaceOf(s)) : 0 };
+          }
           const L = round2(s.w * rowScale), W = round2(s.h * rowScale), h = cabHOf(s), perimeter_m = round2(2 * (L + W));
           // face = vertical wrap + TOP. The top must appear here AND in the working string below:
           // showing the wrap-only expression beside a total that includes the top makes the working
@@ -662,6 +811,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         footprint_m2: round2(row.cabFootprint), face_m2: round2(row.counts.cabinetry),
         working: cabShapes.length
           ? cabShapes.map((s) => {
+              if (isPoly(s)) { const h = cabHOf(s), P = round2(perimPxOf(s) * rowScale), A = round2(areaPxOf(s) * rowScale * rowScale); return h ? `(${P} perimeter)×${h} + (${A}) top` : `(${s.pts.length}-sided ${A} m²) NO HEIGHT`; }
               const L = round2(s.w * rowScale), W = round2(s.h * rowScale), h = cabHOf(s);
               return h ? `(2×(${L}+${W}))×${h} + (${L}×${W}) top` : `(${L}×${W}) NO HEIGHT`;
             }).join(" + ") + ` = ${round2(row.counts.cabinetry)} m² face`
@@ -674,11 +824,11 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       row.contWorking = {
         // v7.9 item 15b — an "On wall" strip adds wall: true and h (the room ceiling height); its
         // m2 is long side x h. A plan strip is unchanged (no wall/h keys).
-        shapes: contShapes.map((s) => ({ w: round2(s.w * rowScale), l: round2(s.h * rowScale), m2: round2(qtyOf(s) || 0),
+        shapes: contShapes.map((s) => ({ ...wlOf(s, rowScale), m2: round2(qtyOf(s) || 0),
           ...(s.onWall ? { wall: true, h: round2(roomCH(s.room)) } : {}) })),
         m2: round2(row.counts.contingent || 0),
         working: contShapes.length
-          ? contShapes.map((s) => s.onWall ? `(${round2(contWallLenOf(s))}×${round2(roomCH(s.room))} wall)` : `(${round2(s.w * rowScale)}×${round2(s.h * rowScale)})`).join(" + ") + ` = ${round2(row.counts.contingent || 0)} m²`
+          ? contShapes.map((s) => s.onWall ? `(${round2(contWallLenOf(s))}×${round2(roomCH(s.room))} wall)` : dimTxt(s, rowScale)).join(" + ") + ` = ${round2(row.counts.contingent || 0)} m²`
           : "no contingent drawn",
       };
       // v5.0 — a VOID ROOM carries its own decon + insulation rather than feeding the job-wide
@@ -702,10 +852,10 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           decon_mode: mode, decon_drawn_m2: round2(dec),
           decon_basis: useAff ? "visibly_affected_entered" : "drawn",
           decon_m2: round2(useAff ? aff : dec), insulation_batts_m2: round2(batts), insulation_blown_m2: round2(blown),
-          shapes: vs.map((s) => ({ w: round2(s.w * rowScale), l: round2(s.h * rowScale), m2: round2(qtyOf(s) || 0),
+          shapes: vs.map((s) => ({ ...wlOf(s, rowScale), m2: round2(qtyOf(s) || 0),
             insulation: !!s.insulation, insulationType: s.insulation ? s.insulationType : null })),
           working: vs.length
-            ? vs.map((s) => `(${round2(s.w * rowScale)}×${round2(s.h * rowScale)})`).join(" + ") + ` = ${round2(dec)} m² decon`
+            ? vs.map((s) => dimTxt(s, rowScale)).join(" + ") + ` = ${round2(dec)} m² decon`
             : "no void decon zone drawn",
         };
         if (useAff) row.voidWork.working += ` drawn; visibly affected ${round2(aff)} m² entered`;
@@ -729,11 +879,11 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     // D1.3 — roof-void working (shape list + human-readable calculation).
     const roofWorking = {
       // property-scope shapes can sit on ANY floor, so each is dimensioned at its own floor's scale
-      shapes: roofShapes.map((s) => ({ w: round2(s.w * (scaleOf(s) || 0)), l: round2(s.h * (scaleOf(s) || 0)), m2: round2(qtyOf(s) || 0),
+      shapes: roofShapes.map((s) => ({ ...wlOf(s, scaleOf(s) || 0), m2: round2(qtyOf(s) || 0),
         insulation: !!s.insulation, insulationType: s.insulation ? s.insulationType : null })),
       decon_m2: round2(decon_m2), insulation_batts_m2: round2(insBatts), insulation_blown_m2: round2(insBlown),
       working: roofShapes.length
-        ? roofShapes.map((s) => `(${round2(s.w * (scaleOf(s) || 0))}×${round2(s.h * (scaleOf(s) || 0))})`).join(" + ") + ` = ${round2(decon_m2)} m² decon`
+        ? roofShapes.map((s) => dimTxt(s, scaleOf(s) || 0)).join(" + ") + ` = ${round2(decon_m2)} m² decon`
         : "no roof void zone drawn",
     };
     return { decon_m2, insBatts, insBlown, floorProt, roofWorking };
@@ -751,14 +901,14 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   // unionAreaPx snaps near-coincident edges first — without that, hand-drawn shapes meant to
   // coincide sit 12.9-19.3 mm apart and the union degenerates back to the sum.
   const computeInsulationRemoval = () => {
-    const flagged = shapes.filter((s) => s.type === "rect" && s.insulation && INSULATION_CATS.has(s.cat));
+    const flagged = shapes.filter((s) => isArea(s) && s.insulation && INSULATION_CATS.has(s.cat));
     const byFloor = [];
     let batts = 0, blown = 0, all = 0, crossOverlap = false;
     for (const f of floors) {
       const fs = flagged.filter((s) => (s.floorId ?? f.id) === f.id && s.floorId === f.id);
       if (!fs.length) continue;
       const sc = f.scale;
-      const toRect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h });
+      const toRect = outlineOf;
       const areaOf = (arr) => sc ? unionAreaPx(arr.map(toRect)) * sc * sc : 0;
       const bShapes = fs.filter((s) => s.insulationType !== "blown_in");   // default/batts
       const nShapes = fs.filter((s) => s.insulationType === "blown_in");
@@ -766,7 +916,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       // union(all) < union(batts)+union(blown) means the two TYPES overlap each other
       const cross = round2(allA) < round2(bA + nA);
       if (cross) crossOverlap = true;
-      const rawSum = sc ? fs.reduce((a, s) => a + s.w * s.h * sc * sc, 0) : 0;
+      const rawSum = sc ? fs.reduce((a, s) => a + areaPxOf(s) * sc * sc, 0) : 0;
       batts += bA; blown += nA; all += allA;
       byFloor.push({
         floor: f.name || "", batts_m2: round2(bA), blown_in_m2: round2(nA),
