@@ -23,7 +23,7 @@ import { ringColour } from "./dimErase.js";                              // v7.1
 import { makeClaudeApi } from "./claudeApi.js";
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
          FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
-         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, voidBadge, isArea } from "./quantities.js";
+         FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, CONTAIN_DASH, voidBadge, isArea } from "./quantities.js";
 import { toolForKey, isTypingTarget, buildChangeRequest } from "./appTools.js";
 import * as I from "./interact.js";
 
@@ -1033,7 +1033,7 @@ export default function App() {
         } else {
           g.strokeStyle = c.color; g.lineWidth = Math.max(3, fs / 4); g.lineCap = "round";
           // v7.8 item 6 — a tape seal draws dotted, so it reads apart from a zip wall
-          g.setLineDash(s.skirtingOnly ? [fs / 2, fs / 3] : (s.cat === "containment" && containMethodOf(s) === "tape_seal") ? [fs / 6, fs / 3] : []);
+          g.setLineDash(s.skirtingOnly ? [fs / 2, fs / 3] : (s.cat === "containment" && CONTAIN_DASH[containMethodOf(s)]?.map((v) => v * fs / 12)) || []);
           g.beginPath(); g.moveTo(s.x1, s.y1); g.lineTo(s.x2, s.y2); g.stroke();
           g.setLineDash([]);
           if (wallInsulationOn(s)) {   // v7.5 item 3 — same dashed inner stroke as on screen
@@ -1076,6 +1076,11 @@ export default function App() {
           if (e.tapeSeal) {   // v7.8 item 6 — white gaps mark the tape-seal swatch
             const my = cy + Math.round(fs * 0.2) + Math.round(fs * 0.175);
             g.strokeStyle = "#fff"; g.lineWidth = Math.max(2, fs / 5); g.setLineDash([fs / 8, fs / 5]);
+            g.beginPath(); g.moveTo(cx, my); g.lineTo(cx + sw, my); g.stroke(); g.setLineDash([]);
+          }
+          if (e.dash) {   // v8.1 — a wall with no zip: the swatch carries the plan's long dashes
+            const my = cy + Math.round(fs * 0.2) + Math.round(fs * 0.175);
+            g.strokeStyle = "#fff"; g.lineWidth = Math.max(2, fs / 5); g.setLineDash([fs / 2, fs / 5]);
             g.beginPath(); g.moveTo(cx, my); g.lineTo(cx + sw, my); g.stroke(); g.setLineDash([]);
           }
           if (e.insulation) {   // v7.5 item 3 — dashed white inner stroke, as on the plan
@@ -2456,7 +2461,7 @@ export default function App() {
                     ) : (
                       <line x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2}
                         stroke={c.color} strokeWidth={(isSel ? 5 : 3.5) / zoom} strokeLinecap="round"
-                        strokeDasharray={s.skirtingOnly ? `${6 / zoom} ${4 / zoom}` : (s.cat === "containment" && containMethodOf(s) === "tape_seal") ? `${2 / zoom} ${4 / zoom}` : undefined} />
+                        strokeDasharray={s.skirtingOnly ? `${6 / zoom} ${4 / zoom}` : (s.cat === "containment" && CONTAIN_DASH[containMethodOf(s)]?.map((v) => v / zoom).join(" ")) || undefined} />
                     )}
                     {/* v7.5 item 3 — wall strip + cavity insulation: dashed white inner stroke */}
                     {s.type === "line" && wallInsulationOn(s) && (
