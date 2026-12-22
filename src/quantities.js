@@ -150,14 +150,17 @@ export const FINDING_KINDS = [
 export const findingKindById = (id) => FINDING_KINDS.find((k) => k.id === id);
 
 // ---------- v7.8 item 6 — containment method (price list containment_tape_seal_each, CONT7) ----------
-// A barrier is a zip wall (default; standard / large-format by length) or an airtight TAPE SEAL: a door
-// taped shut that is not a thoroughfare, so no zip wall goes up. Stored on the shape as containMethod;
-// absent = zip wall, so every existing job reads exactly as before.
+// A barrier is a zip wall (default), a containment wall with NO ZIP (v8.1, Jordan 23 Dec 2026), or an airtight
+// TAPE SEAL: a door taped shut that is not a thoroughfare, so no wall goes up. Stored on the shape as
+// containMethod; absent = zip wall, so every existing job reads exactly as before.
 export const CONTAIN_METHODS = [
   { value: "zip_wall",  label: "Zip wall" },
+  { value: "no_zip",    label: "Wall with no zip" },
   { value: "tape_seal", label: "Tape seal (door, not a thoroughfare)" },
 ];
-export const containMethodOf = (s) => (s?.containMethod === "tape_seal" ? "tape_seal" : "zip_wall");
+export const containMethodOf = (s) => (CONTAIN_METHODS.some((m) => m.value === s?.containMethod) ? s.containMethod : "zip_wall");
+// canvas and scope-image dash pattern per method, in units of the line's own scale; zip wall is solid
+export const CONTAIN_DASH = { zip_wall: null, no_zip: [8, 3], tape_seal: [2, 4] };
 
 // ---------- v7.8 item 10(b) — a room name with an unclosed bracket ----------
 // BMLJ00831 exported "Living Room (N": the name was STORED cut (the PROJECT file held the same text),
@@ -288,7 +291,7 @@ export const keepDrawnShape = (s, zoom) => {
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v8.0";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v8.1";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -553,7 +556,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   const shapeLabel = (s) => {
     const sc = scaleOf(s);
     if (!sc) return "no scale";
-    if (s.cat === "containment") return `${fmt(lenOf(s))} m${containMethodOf(s) === "tape_seal" ? " tape seal" : ""}`;   // v7.5 item 5 — eyeball the > 1.5 m cut; v7.8 method
+    if (s.cat === "containment") return `${fmt(lenOf(s))} m${({ tape_seal: " tape seal", no_zip: " no zip" })[containMethodOf(s)] || ""}`;   // v7.5 item 5 — eyeball the > 1.5 m cut; v7.8 method
     if (s.cat === "wall_strip" && s.skirtingOnly) return `${fmt(lenOf(s))} m skirting`;
     const q = qtyOf(s);
     if (isPoly(s)) {   // v8.0
@@ -1012,8 +1015,10 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       let text;
       if (c.id === "containment") {
         const tape = cs.filter((s) => containMethodOf(s) === "tape_seal");
-        const zip = cs.length - tape.length;
+        const noZip = cs.filter((s) => containMethodOf(s) === "no_zip");
+        const zip = cs.length - tape.length - noZip.length;
         if (zip) out.push({ color: c.color, kind: "line", label: c.label, text: `${zip} ×` });
+        if (noZip.length) out.push({ color: c.color, kind: "line", dash: "no_zip", label: "Containment — wall with no zip", text: `${noZip.length} ×` });
         if (tape.length) out.push({ color: c.color, kind: "line", tapeSeal: true, label: "Containment — tape seal (door)", text: `${tape.length} ×` });
         continue;
       }
