@@ -86,6 +86,25 @@ test("unticking separates the two faces, re-ticking joins them; the counting roo
   assert.ok(copy.shapes.every((s) => !("ownsCavityWith" in s) && !("noPair" in s)));
 });
 
+test("insulation ticked on both faces of one wall is charged once, in the room that counts the cavity", () => {
+  const { j, bath, bed } = two();
+  j.line("wall_strip", bath, 0, 0, 2, 0, { insulationRemoval: true });
+  j.line("wall_strip", bed, 0, 0.1, 2, 0.1, { insulationRemoval: true });
+  const e = exportFromProject(j.p);
+  assert.deepEqual(e.rooms.map((r) => r.wall_insulation_removal_m2), [4.8, 0]);
+  assert.equal(e.rooms[1].wall_insulation_shared_m2, 4.8);
+  assert.equal(e.property.wall_insulation_removal_m2, 4.8);
+});
+
+test("insulation ticked on one face only is charged as before", () => {
+  const { j, bath, bed } = two();
+  j.line("wall_strip", bath, 0, 0, 2, 0);
+  j.line("wall_strip", bed, 0, 0.1, 2, 0.1, { insulationRemoval: true });
+  const e = exportFromProject(j.p);
+  assert.deepEqual(e.rooms.map((r) => r.wall_insulation_removal_m2), [0, 4.8]);
+  assert.ok(e.rooms.every((r) => !("wall_insulation_shared_m2" in r)));
+});
+
 test("an uncalibrated floor pairs nothing", () => {
   const { j, bath, bed } = two();
   j.line("wall_strip", bath, 0, 0, 2, 0); j.line("wall_strip", bed, 0, 0.1, 2, 0.1);

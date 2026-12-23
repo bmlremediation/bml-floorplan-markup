@@ -591,19 +591,22 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   const wallCavityByRoom = () => {
     const out = new Map();
     const nameOf = (id) => rooms.find((r) => r.id === id)?.name || "Unassigned";
-    const at = (id) => { const k = rooms.some((r) => r.id === id) ? id : null; if (!out.has(k)) out.set(k, { paired: 0, both: 0, pairs: [] }); return out.get(k); };
+    const at = (id) => { const k = rooms.some((r) => r.id === id) ? id : null; if (!out.has(k)) out.set(k, { paired: 0, both: 0, insShared: 0, pairs: [] }); return out.get(k); };
     for (const p of wallPairs().pairs) {
       const frame = round2(p.frameM2), other = p.owner === p.a ? p.b : p.a;
       at(p.a.room).paired += frame;
       at(p.b.room).paired += frame;
       const o = at(p.owner.room);
       o.both += frame;
+      // insulation ticked on both faces is one layer in one cavity: the room that counts the cavity keeps it
+      if (wallInsulationOn(p.a) && wallInsulationOn(p.b)) at(other.room).insShared += frame;
       o.pairs.push({ with_room: nameOf(other.room), shared_m: round2(p.sharedM), frame_m2: frame, found: p.manual ? "by hand" : "from the drawing" });
     }
     return out;
   };
 
   const roomRows = () => {
+    const cavityByRoom = wallCavityByRoom();
     const ids = [...rooms.map((r) => r.id), null];
     return ids.map((rid) => {
       const room = rooms.find((r) => r.id === rid);
@@ -704,7 +707,9 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           // property.insulation_removal, which is the netted roof-void / strip-ceiling (horizontal
           // plane) union with the batts / blown-in split that quantify prices from.
           const insLines = cs.filter(wallInsulationOn);
-          row.wallInsulM2 = insLines.reduce((a, s) => a + (qtyOf(s) || 0), 0);
+          const insFaces = insLines.reduce((a, s) => a + (qtyOf(s) || 0), 0);
+          row.wallInsulShared = Math.min(round2(cavityByRoom.get(rid)?.insShared || 0), round2(insFaces));
+          row.wallInsulM2 = insFaces - row.wallInsulShared;
           row.wallWorking = {
             lines: cs.map((s) => ({ length_m: round2(lenOf(s)), height_m: s.skirtingOnly ? null : round2(wallEffHeight(s)),
               m2: round2(qtyOf(s) || 0), cornice: !!s.cornice, skirting: !!s.skirting, skirtingOnly: !!s.skirtingOnly,
@@ -723,9 +728,9 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         row.wallWorking.linm = round2(row.wallLinm);
         row.wallWorking.m2 = round2(row.counts.wall_strip);
         row.wallWorking.working += ` = ${round2(row.counts.wall_strip)} m²`;
-        if (row.wallInsulM2 > 0) {
+        if (row.wallInsulM2 > 0 || row.wallInsulShared > 0) {
           const ins = rs.filter((s) => s.cat === "wall_strip" && wallInsulationOn(s));
-          row.wallWorking.working += `; insulation: ${ins.map((s) => `${round2(lenOf(s))}×${round2(wallEffHeight(s))}`).join(" + ")} = ${round2(row.wallInsulM2)} m²`;
+          row.wallWorking.working += `; insulation: ${ins.map((s) => `${round2(lenOf(s))}×${round2(wallEffHeight(s))}`).join(" + ")}${row.wallInsulShared ? ` less ${row.wallInsulShared} already counted on the other face` : ""} = ${round2(row.wallInsulM2)} m²`;
         }
       }
       // ---- v4.0 CONDITION 2: UNION footprints per height-group FIRST, apply the factor ONCE
@@ -1171,6 +1176,8 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // v7.5 item 3 — wall-CAVITY insulation removal (sum of the flagged lines' m²). Never part of
         // property.insulation_removal (roof-void / strip-ceiling, netted, batts vs blown split).
         wall_insulation_removal_m2: round2(r.wallInsulM2 || 0),
+        // v8.2 — flagged on both faces of one wall, counted in the other room (so the lines sum to more)
+        ...(r.wallInsulShared ? { wall_insulation_shared_m2: r.wallInsulShared } : {}),
         // v8.2 — present only where a wall of this room is stripped from both sides (the engine reads both keys).
         ...(cav ? {
           wall_cavity_paired_m2: Math.min(round2(cav.paired), round2(r.counts.wall_strip || 0)),

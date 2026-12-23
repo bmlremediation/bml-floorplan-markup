@@ -85,11 +85,13 @@ export function findWallPairs(lines, { scaleOf, heightOf, floorOf = (s) => s.flo
       for (const [c, d] of pieces) { take(a, [c, d]); take(b, [g.toB(c), g.toB(d)].sort((m, n) => m - n)); }
     }
     const hA = heightOf(a), hB = heightOf(b);
+    // A hand pairing keeps the figures it had: the smaller face, and with no room chosen the first one.
+    const faceA = lenM(a) * hA, faceB = lenM(b) * hB;
     // Which room counts the cavity: the choice made in the panel, else the bigger face, else the first room.
     const owner = has(a.ownsCavityWith, b.id) || (manual && a.cavityOwner) ? a
       : has(b.ownsCavityWith, a.id) || (manual && b.cavityOwner) ? b
-        : lenM(b) * hB > lenM(a) * hA + 0.005 ? b
-          : lenM(a) * hA > lenM(b) * hB + 0.005 ? a
+        : !manual && faceB > faceA + 0.005 ? b
+          : !manual && faceA > faceB + 0.005 ? a
             : roomRank(b) < roomRank(a) ? b : a;
     let seg = null;
     if (pieces.length) {
@@ -98,7 +100,7 @@ export function findWallPairs(lines, { scaleOf, heightOf, floorOf = (s) => s.flo
       const [x1, y1] = at(c), [x2, y2] = at(d);
       seg = { x1, y1, x2, y2 };
     }
-    pairs.push({ a, b, sharedM, frameM2: sharedM * Math.min(hA, hB), owner, manual, seg });
+    pairs.push({ a, b, sharedM, frameM2: manual ? Math.min(faceA, faceB) : sharedM * Math.min(hA, hB), owner, manual, seg });
   }
   return { pairs, dismissed };
 }

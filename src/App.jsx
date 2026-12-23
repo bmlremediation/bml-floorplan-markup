@@ -1993,7 +1993,7 @@ export default function App() {
                                   </label>
                                   {p.on && (
                                     <span style={st.meta}>
-                                      {fmt(p.frameM2)} m² cavity counted once, in {roomName(p.owner.room)}{" "}
+                                      {fmt(p.frameM2)} m² cavity counted once, in {roomName(p.owner.room)}{wallInsulationOn(p.a) && wallInsulationOn(p.b) ? ", insulation too" : ""}{" "}
                                       {p.a.room !== p.b.room && (
                                         <button type="button" style={{ fontSize: 11 }} data-testid="both-faces-owner"
                                           onClick={() => { const to = p.owner.id === sel.id ? other : sel; edit((s) => setCavityOwner(s, to.id, to.id === sel.id ? other.id : sel.id)); }}>

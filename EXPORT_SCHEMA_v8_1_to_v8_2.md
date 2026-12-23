@@ -7,6 +7,8 @@ Back-to-back walls are found from the drawing instead of being paired by hand. `
 | `rooms[].wall_cavity_paired_m2` | new in the export | m² of this room's wall strip that shares a cavity with another strip. Present only where the room has such a wall. |
 | `rooms[].wall_cavity_both_faces_m2` | new in the export | m² of open frame this room counts once (shared length x the lower strip height). |
 | `rooms[].wall_cavity_pairs` | new, audit only | `[{with_room, shared_m, frame_m2, found}]`; `found` is `"from the drawing"` or `"by hand"`. |
+| `rooms[].wall_insulation_removal_m2` | changed where both faces are ticked | The shared area is counted once, in the room that counts the cavity. |
+| `rooms[].wall_insulation_shared_m2` | new | m² flagged in this room but counted in the other; the insulation-flagged lines sum to this much more. |
 | `rooms[].wall_strip.lines[].both_faces_pair`, `cavity_owner` | removed | Replaced by the room keys above. |
 | flags `WALL_PAIR_INCOMPLETE`, `WALL_PAIR_NO_OWNER` | retired | Codes are not reused. |
 
@@ -17,5 +19,5 @@ least 0.04 m apart. A stretch of a face is paired once. The room with the bigger
 **PROJECT file:** `shapes[].noPair` (ids this line was unticked against) and `shapes[].ownsCavityWith` (ids where
 this line's room was chosen to count the cavity). An old `bothFacesPair` still counts.
 
-**Engine readiness:** the engine has read both room keys since v7.19. No engine change is needed to price a
-v8.2 export.
+**Engine readiness:** the engine has read both room keys since v7.19. An engine older than v8.40 prices shared
+insulation correctly but adds a confirm that the lines and the room figure differ.
