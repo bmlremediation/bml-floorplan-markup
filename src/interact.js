@@ -249,7 +249,7 @@ export function beginPlace(env, marker, pt) {
 
 // Ctrl-drag (Slides): the drag carries copies and the originals stay where they were.
 export function cloneItems(shapes, markers, newId, patch = () => ({})) {
-  const strip = ({ bothFacesPair: _pair, cavityOwner: _owner, ...rest }) => rest;   // a wall pairing names two specific lines; a copy starts unpaired
+  const strip = ({ bothFacesPair: _pair, cavityOwner: _owner, noPair: _no, ownsCavityWith: _own, ...rest }) => rest;   // a wall pairing names two specific lines; a copy starts unpaired
   return { shapes: shapes.map((s) => ({ ...strip(s), id: newId(), ...patch(s) })), markers: markers.map((m) => ({ ...m, id: newId(), ...patch(m) })) };
 }
 

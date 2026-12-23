@@ -32,27 +32,17 @@ test("ceiling height 0 or blank raises CEILING_HEIGHT_NOT_SET (ERROR); 2.4 does 
   assert.ok(!exportFromProject(ok.p).flags.some((x) => x.code === "CEILING_HEIGHT_NOT_SET"));
 });
 
-test("PA-2026-12-12-05: both faces of one wall export the pair id and the owner", () => {
+test("PA-2026-12-12-05 (v8.2): a wall paired by hand before still counts once, in the room chosen then", () => {
   const j = project();
   const bath = j.room("Bath"), bed = j.room("Bedroom");
-  j.line("wall_strip", bath, 0, 0, 2, 0, { bothFacesPair: "P1", cavityOwner: true });
-  j.line("wall_strip", bed, 0, 0.1, 2, 0.1, { bothFacesPair: "P1" });
-  j.line("wall_strip", bed, 3, 0, 5, 0);
+  j.line("wall_strip", bath, 0, 0, 2, 0, { bothFacesPair: "P1" });
+  j.line("wall_strip", bed, 0, 0.6, 2, 0.6, { bothFacesPair: "P1", cavityOwner: true });
   const e = exportFromProject(j.p);
-  const lines = (name) => e.rooms.find((r) => r.name === name).wall_strip.lines;
-  assert.deepEqual([lines("Bath")[0].both_faces_pair, lines("Bath")[0].cavity_owner], ["P1", true]);
-  assert.deepEqual([lines("Bedroom")[0].both_faces_pair, lines("Bedroom")[0].cavity_owner], ["P1", false]);
-  assert.ok(!("both_faces_pair" in lines("Bedroom")[1]), "an unpaired line carries no pair keys");
-  assert.ok(!e.flags.some((f) => f.code.startsWith("WALL_PAIR")));
-});
-
-test("a pair on one line is WALL_PAIR_INCOMPLETE (ERROR); a pair with no owner is WALL_PAIR_NO_OWNER (FLAG)", () => {
-  const a = project(); a.line("wall_strip", a.room("Bath"), 0, 0, 2, 0, { bothFacesPair: "P7" });
-  assert.equal(exportFromProject(a.p).flags.find((f) => f.code === "WALL_PAIR_INCOMPLETE").severity, "ERROR");
-  const b = project();
-  b.line("wall_strip", b.room("Bath"), 0, 0, 2, 0, { bothFacesPair: "P8" });
-  b.line("wall_strip", b.room("Bed"), 0, 0.1, 2, 0.1, { bothFacesPair: "P8" });
-  assert.equal(exportFromProject(b.p).flags.find((f) => f.code === "WALL_PAIR_NO_OWNER").severity, "FLAG");
+  const room = (name) => e.rooms.find((r) => r.name === name);
+  assert.equal(room("Bedroom").wall_cavity_both_faces_m2, 4.8);
+  assert.equal(room("Bath").wall_cavity_both_faces_m2, 0);
+  assert.equal(room("Bath").wall_cavity_paired_m2, 4.8);
+  assert.ok(!("both_faces_pair" in room("Bath").wall_strip.lines[0]), "the per-line keys are no longer exported");
 });
 
 test("PA-2026-12-14-04: label tests read Encircle's sizes and lengths, never a bare number or a room name", () => {

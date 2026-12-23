@@ -59,6 +59,12 @@ where local fixture plans/exports go.
   in the export with a hard ERROR flag (export keys `property.roof_void_LEGACY_UNMIGRATED` /
   `property.equipment_legacy`; flag codes `ROOF_VOID_UNMIGRATED` / `EQUIPMENT_LEGACY_COUNTS`).
 
+## Back-to-back walls (v8.2)
+
+Which wall strips are two faces of one wall is worked out from the drawing in `src/wallPairs.js` (pure,
+covered by `tests/v82_back_to_back.test.mjs`). The tick in the panel corrects it; there is no hand pairing.
+A change to the rule changes the price of a job, so change it there, with a test.
+
 ## Canvas interaction (v8.0)
 
 Selecting, moving, resizing, drawing, snapping, copying and undo / redo follow Google Slides. Every

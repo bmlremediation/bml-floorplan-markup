@@ -25,6 +25,7 @@ import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_
          FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
          FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, CONTAIN_DASH, voidBadge, isArea } from "./quantities.js";
 import { toolForKey, isTypingTarget, buildChangeRequest } from "./appTools.js";
+import { setPaired, setCavityOwner } from "./wallPairs.js";
 import * as I from "./interact.js";
 
 const FILL_OPACITY = 0.35;
@@ -231,6 +232,7 @@ export default function App() {
   const Q = makeQuantities({ jobName, rooms, shapes, markers, floors, activeFloor, property });
   const { scaleOf, wallInsulationOn, fmt, roomCH, qtyOf, shapeLabel, roomRows, computePropertyTotals,
           computeInsulationRemoval, computeEquipment, round2, buildExport } = Q;
+  const wallPairList = Q.wallPairs();   // v8.2 — back-to-back strips, shown on the plan and in the panel
 
   // ---------- home: load job index ----------
   useEffect(() => { if (storageOk) listJobs().then(setIndex).catch(() => setIndex([])); }, [storageOk]);
@@ -1970,44 +1972,39 @@ export default function App() {
                         <input type="checkbox" checked={wallInsulationOn(sel)} disabled={!!sel.skirtingOnly}
                           onChange={(e) => { pushUndo(); const v = e.target.checked; setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, insulationRemoval: v } : s)); }} /> Remove insulation from wall cavity
                       </label>
-                      {/* v7.11 (Jordan 11 Dec 2026, PA-2026-12-12-05) — a wall stripped on BOTH faces is one cavity:
-                          pair this line with the other face's line (drawn in the next room) so DC01 counts it once. */}
-                      {!sel.skirtingOnly && (() => {
+                      {/* v8.2 (Jordan 23 Dec 2026) — back-to-back walls are found from the drawing (wallPairs.js);
+                          the tick corrects one that isn't the same wall, and the room that counts it can be switched. */}
+                      {!sel.skirtingOnly && sel.type === "line" && (() => {
                         const roomName = (rid) => rooms.find((r) => r.id === rid)?.name || "no room";
-                        const fidOf = (x) => x.floorId ?? activeFloor;
-                        const others = shapes.filter((x) => x.cat === "wall_strip" && x.type === "line" && x.id !== sel.id && !x.skirtingOnly
-                          && fidOf(x) === fidOf(sel) && x.room !== sel.room);
-                        const partner = sel.bothFacesPair ? shapes.find((x) => x.id !== sel.id && x.bothFacesPair === sel.bothFacesPair) : null;
-                        const unpair = (a, pid) => pid ? a.map((x) => x.bothFacesPair === pid ? { ...x, bothFacesPair: undefined, cavityOwner: undefined } : x) : a;
-                        const setPartner = (v) => {
-                          pushUndo();
-                          setShapes((a) => {
-                            let next = unpair(a, sel.bothFacesPair);
-                            if (!v) return next;
-                            const other = next.find((x) => String(x.id) === v); if (!other) return next;
-                            next = unpair(next, other.bothFacesPair);
-                            const pid = `W${sel.id}-${other.id}`;
-                            return next.map((x) => x.id === sel.id ? { ...x, bothFacesPair: pid, cavityOwner: true }
-                              : x.id === other.id ? { ...x, bothFacesPair: pid, cavityOwner: false } : x);
-                          });
-                        };
-                        const setOwner = (ownerId) => { pushUndo(); setShapes((a) => a.map((x) => x.bothFacesPair && x.bothFacesPair === sel.bothFacesPair ? { ...x, cavityOwner: x.id === ownerId } : x)); };
+                        const mine = (p) => p.a.id === sel.id || p.b.id === sel.id;
+                        const rows = [...wallPairList.pairs.filter(mine).map((p) => ({ ...p, on: true })), ...wallPairList.dismissed.filter(mine)];
+                        const edit = (fn) => { pushUndo(); setShapes(fn); };
                         return (
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }} data-testid="both-faces">
-                            <div style={st.row}>
-                              <span style={st.meta} title="The same wall stripped from the other room too: the open frame is one cavity, counted once">Other face stripped:</span>
-                              <select style={{ ...st.selectEl, flex: 1 }} value={partner ? String(partner.id) : ""} onChange={(e) => setPartner(e.target.value)} data-testid="both-faces-pair">
-                                <option value="">— not paired (one face) —</option>
-                                {others.map((x) => <option key={x.id} value={String(x.id)}>{roomName(x.room)}: {shapeLabel(x)}</option>)}
-                              </select>
-                            </div>
-                            {partner && (
-                              <div style={{ ...st.row, fontSize: 11.5, flexWrap: "wrap", gap: 8 }}>
-                                <span style={st.meta}>Count the cavity in:</span>
-                                <label><input type="radio" checked={!!sel.cavityOwner} onChange={() => setOwner(sel.id)} /> {roomName(sel.room)}</label>
-                                <label><input type="radio" checked={!!partner.cavityOwner} onChange={() => setOwner(partner.id)} /> {roomName(partner.room)}</label>
-                              </div>
-                            )}
+                            {!rows.length && <span style={st.meta}>Back to back: none found. A strip on the other side of this wall (within 250 mm) is picked up by itself.</span>}
+                            {rows.map((p) => {
+                              const other = p.a.id === sel.id ? p.b : p.a;
+                              return (
+                                <div key={other.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                                  <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5 }}>
+                                    <input type="checkbox" checked={!!p.on} data-testid="both-faces-tick"
+                                      onChange={(e) => { const v = e.target.checked; edit((s) => setPaired(s, sel.id, other.id, v)); }} />
+                                    Same wall as {roomName(other.room)}, {fmt(p.sharedM)} m shared
+                                  </label>
+                                  {p.on && (
+                                    <span style={st.meta}>
+                                      {fmt(p.frameM2)} m² cavity counted once, in {roomName(p.owner.room)}{wallInsulationOn(p.a) && wallInsulationOn(p.b) ? ", insulation too" : ""}{" "}
+                                      {p.a.room !== p.b.room && (
+                                        <button type="button" style={{ fontSize: 11 }} data-testid="both-faces-owner"
+                                          onClick={() => { const to = p.owner.id === sel.id ? other : sel; edit((s) => setCavityOwner(s, to.id, to.id === sel.id ? other.id : sel.id)); }}>
+                                          Count it in {roomName((p.owner.id === sel.id ? other : sel).room)} instead
+                                        </button>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })()}
@@ -2479,6 +2476,12 @@ export default function App() {
                   </g>
                 );
               })}
+              {/* v8.2 — a teal dashed line between two faces marks the stretch whose cavity is counted once */}
+              {!hiddenCats.has("wall_strip") && wallPairList.pairs.filter((p) => p.seg && (p.a.floorId ?? activeFloor) === activeFloor
+                && !hiddenRooms.has(p.a.room) && !hiddenRooms.has(p.b.room)).map((p) => (
+                <line key={`bb-${p.a.id}-${p.b.id}`} {...p.seg} stroke="#00897b" strokeWidth={5 / zoom} strokeOpacity={0.9}
+                  strokeDasharray={`${9 / zoom} ${5 / zoom}`} style={{ pointerEvents: "none" }} data-testid="back-to-back" />
+              ))}
               {/* v7.0 item 8 — equipment markers: FIXED SCREEN SIZE (÷zoom), white disc behind
                   so they stay readable over any fill colour, ring when selected */}
               {markers.filter((m) => (m.floorId ?? activeFloor) === activeFloor && !hiddenRooms.has(m.room)).map((m) => {
