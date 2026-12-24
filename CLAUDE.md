@@ -65,6 +65,13 @@ Which wall strips are two faces of one wall is worked out from the drawing in `s
 covered by `tests/v82_back_to_back.test.mjs`). The tick in the panel corrects it; there is no hand pairing.
 A change to the rule changes the price of a job, so change it there, with a test.
 
+## Contents, waste, one-surface cleans (v8.3)
+
+`property.contents` and `property.waste_method` are the only stored choices; the old contents keys and
+`skip_bin` are derived at export (`contentsAliases`). Off-site storage always carries the inventory. A
+Condition 2 shape's `c2Surfaces` (`ceiling` | `floor`) counts that surface once with no walls, and only strip
+off a counted surface is deducted. Tests: `tests/v83_contents_waste_surfaces.test.mjs`.
+
 ## Canvas interaction (v8.0)
 
 Selecting, moving, resizing, drawing, snapping, copying and undo / redo follow Google Slides. Every

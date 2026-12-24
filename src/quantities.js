@@ -64,8 +64,11 @@ export const DEFAULT_PROPERTY = {
   drymatic_days: "",
   air_mover_units: "", air_mover_days: "",
   ac_ducted_units: "", ac_duct_removal_rooms: "", prv_areas: "",
-  contents_packout: false, contents_inventory: false, skip_bin: false, asbestos_testing: false, asbestos_tests: "",
-  contents_storage: "none", roof_void_mode: "all_surfaces",
+  asbestos_testing: false, asbestos_tests: "",
+  // v8.3 — contents: one base and any number of numbered options; waste: one method. The old keys
+  // (contents_packout, contents_inventory, contents_storage, skip_bin) are derived at export only.
+  contents: { base: "", base_inventory: false, options: [] }, contents_mapped: false, waste_method: "",
+  roof_void_mode: "all_surfaces",
   // v7.5 item 7 — Claims Hero job? true | false | null. REQUIRED choice with NO default: null until
   // Jordan picks Yes/No in the job header. NEVER inferred from the client / company / project name.
   ch: null,
@@ -81,6 +84,57 @@ export const inventoryOfProperty = (p) => {
   if (v === "optional") return "optional";
   return "";
 };
+// v8.3 (Jordan 24 Dec 2026, BMLJ00885) — contents options and waste handling.
+export const CONTENTS_METHODS = [
+  { value: "onsite_location",  label: "Pack-out to an on-site location" },
+  { value: "onsite_container", label: "Pack-out to an on-site shipping container" },
+  { value: "offsite",          label: "Pack-out to off-site storage, with inventory" },
+];
+export const CONTENTS_BASES = [
+  { value: "", label: "not selected" },
+  { value: "customer", label: "Contents removed by customer" },
+  ...CONTENTS_METHODS,
+  { value: "none", label: "No contents in the zone" },
+];
+export const CONTENTS_OPTIONS = [...CONTENTS_METHODS, { value: "inventory", label: "Inventory only" }];
+export const WASTE_METHODS = [
+  { value: "", label: "not set" },
+  { value: "skip", label: "Skip bin" },
+  { value: "trailer", label: "Waste trailer" },
+  { value: "van", label: "Van to workshop" },
+];
+const isMethod = (v) => CONTENTS_METHODS.some((m) => m.value === v);
+// The stored choice: { base, base_inventory (Jordan's own tick), options (in the order ticked) }.
+// A job saved before v8.3 is mapped from its old keys.
+export const contentsStored = (p) => {
+  const c = p?.contents;
+  if (c && typeof c === "object") {
+    const base = CONTENTS_BASES.some((b) => b.value === c.base) ? c.base : "";
+    const options = (Array.isArray(c.options) ? c.options : []).filter((o, i, a) => CONTENTS_OPTIONS.some((x) => x.value === o) && a.indexOf(o) === i);
+    return { base, base_inventory: !!c.base_inventory, options };
+  }
+  const st = p?.contents_storage, inv = inventoryOfProperty(p);
+  const base = st === "offsite" ? "offsite" : p?.contents_packout || st === "onsite" ? "onsite_location" : "";
+  return { base, base_inventory: inv === "included", options: inv === "optional" && base !== "offsite" ? ["inventory"] : [] };
+};
+// What the choice means: off-site storage always carries the inventory ("We can't take custody of
+// contents without an inventory"), and an option that repeats the base is dropped.
+export const contentsOf = (p) => {
+  const c = contentsStored(p);
+  const base_inventory = c.base === "offsite" || c.base_inventory;
+  return { base: c.base, base_inventory, options: c.options.filter((o) => o !== c.base && !(o === "inventory" && base_inventory)) };
+};
+export const setContentsBase = (c, base) => ({ ...c, base, options: c.options.filter((o) => o !== base) });
+export const toggleContentsOption = (c, o) => ({ ...c, options: c.options.includes(o) ? c.options.filter((x) => x !== o) : [...c.options, o] });
+export const hasContents = (p) => { const c = contentsOf(p); return !!(c.base || c.base_inventory || c.options.length); };
+export const contentsAliases = (c) => ({
+  contents_packout: isMethod(c.base),
+  contents_inventory: c.base_inventory ? "included" : c.options.includes("inventory") || c.options.includes("offsite") ? "optional" : false,
+  contents_storage: c.base === "offsite" ? "offsite" : isMethod(c.base) ? "onsite" : "none",
+});
+export const wasteOf = (p) => (p?.waste_method !== undefined && p?.waste_method !== null
+  ? (WASTE_METHODS.some((w) => w.value === p.waste_method) ? p.waste_method : "")
+  : p?.skip_bin ? "skip" : "");
 // Legacy property keys carried invisibly so an old job NEVER silently loses a quantity on
 // re-export. Unit counts cannot be converted to markers (no positions) and drying-mat UNITS
 // cannot be converted to m² — so they ride along, export under equipment.legacy_* with a loud
@@ -89,6 +143,13 @@ export const LEGACY_EQUIP_KEYS = ["afd_units", "dehum_units", "drymatic_units", 
 export function migrateProperty(p) {
   const out = { ...DEFAULT_PROPERTY };
   for (const k of Object.keys(DEFAULT_PROPERTY)) if (p && p[k] != null) out[k] = p[k];
+  // v8.3 — old contents ticks and the old Skip bin tick become the new choices; a mapped contents
+  // choice is flagged until Jordan confirms it.
+  if (p && !p.contents) {
+    out.contents = contentsStored(p);
+    out.contents_mapped = !!(out.contents.base || out.contents.base_inventory || out.contents.options.length);
+  } else out.contents = contentsStored(out);
+  if (p && p.waste_method === undefined) out.waste_method = wasteOf(p);
   // v4.x adf_* -> afd_* (days only now; the unit count folds into the legacy ride-along)
   if (out.afd_days === "" && p?.adf_days != null && p.adf_days !== "") out.afd_days = p.adf_days;
   for (const k of LEGACY_EQUIP_KEYS) {
@@ -292,7 +353,7 @@ export const keepDrawnShape = (s, zoom) => {
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v8.2";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v8.3";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -563,7 +624,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     if (isPoly(s)) {   // v8.0
       if (s.cat === "cabinetry") return cabHOf(s) ? `${s.pts.length}-sided, h=${fmt(cabHOf(s), 2)} = ${fmt(q)} m² face` : `${s.pts.length}-sided — set height ⚠`;
       if (s.cat === "contingent" && s.onWall) return `${fmt(contWallLenOf(s))}×${fmt(roomCH(s.room))} m wall = ${fmt(q)} m²`;
-      return `${s.pts.length}-sided = ${fmt(q)} m²${s.cat === "condition2" ? " fp" : ""}`;
+      return `${s.pts.length}-sided = ${fmt(q)} m²${s.cat === "condition2" ? (s.c2Surfaces === "ceiling" || s.c2Surfaces === "floor" ? ` ${s.c2Surfaces} only` : " fp") : ""}`;
     }
     if (s.cat === "cabinetry") {
       const L = s.w * sc, W = s.h * sc, h = cabHOf(s);
@@ -573,7 +634,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
     if (s.cat === "contingent" && s.onWall) return `${fmt(contWallLenOf(s))}×${fmt(roomCH(s.room))} m wall = ${fmt(q)} m²`;
     if (s.type === "rect") {
       const L = s.w * sc, W = s.h * sc;
-      return s.cat === "condition2" ? `${fmt(L)}×${fmt(W)} m = ${fmt(q)} m² fp` : `${fmt(L)}×${fmt(W)} m = ${fmt(q)} m²`;
+      return s.cat === "condition2" ? `${fmt(L)}×${fmt(W)} m = ${fmt(q)} m² ${s.c2Surfaces === "ceiling" || s.c2Surfaces === "floor" ? `${s.c2Surfaces} only` : "fp"}` : `${fmt(L)}×${fmt(W)} m = ${fmt(q)} m²`;
     }
     if (s.cat === "wall_strip") {
       const len = lenOf(s), ch = wallEffHeight(s);
@@ -742,13 +803,17 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       const c2Shapes = c2s.map((s) => ({
         s, w: round2(sidesPxOf(s)[0] * rowScale), l: round2(sidesPxOf(s)[1] * rowScale), m2: round2(areaPxOf(s) * rowScale * rowScale), txt: dimTxt(s, rowScale),
         h_override: parseFloat(s.c2H) || null,
+        // v8.3 (Jordan 24 Dec 2026) — "ceiling" or "floor": that one surface only, no walls.
+        only: s.c2Surfaces === "ceiling" || s.c2Surfaces === "floor" ? s.c2Surfaces : null,
       }));
-      const groups = new Map(); // effective height -> shape entries
+      const groups = new Map(); // effective height, or the one surface -> shape entries
       c2Shapes.forEach((cs2) => {
-        const h = cs2.h_override || row.ch;
+        const h = cs2.only || cs2.h_override || row.ch;
         if (!groups.has(h)) groups.set(h, []);
         groups.get(h).push(cs2);
       });
+      const hasAll = c2Shapes.some((cs2) => !cs2.only);
+      row.c2NeedsHeight = hasAll;
       const groupEntries = [...groups.entries()];
       let c2Footprint = 0, c2Surface = 0, overlapNetted = false;
       const heightGroups = [];
@@ -760,6 +825,13 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         const gNetted = round2(unionM2raw) < round2(sumFootprints);
         if (gNetted) overlapNetted = true;
         c2Footprint += unionM2raw;
+        if (typeof h === "string") {   // one surface: the area once, no walls, no height
+          c2Surface += unionM2raw;
+          heightGroups.push({ height: null, surfaces: h, footprint_m2: round2(unionM2raw), perimeter_m: round2(unionPerimM),
+            floor_ceiling_m2: round2(unionM2raw), walls_m2: 0,
+            surface_m2: round2(unionM2raw), shape_count: group.length, overlap_netted: gNetted });
+          continue;
+        }
         // v4.1 GEOMETRY: floor + ceiling are AREAS (2 x union area); walls are PERIMETER x height.
         const gSurface = 2 * unionM2raw + unionPerimM * h;
         c2Surface += gSurface;
@@ -767,13 +839,17 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
           floor_ceiling_m2: round2(2 * unionM2raw), walls_m2: round2(unionPerimM * h),
           surface_m2: round2(gSurface), shape_count: group.length, overlap_netted: gNetted });
       }
-      const c2Deduct = (row.counts.wall_strip || 0) + (row.counts.ceiling_strip || 0) + (row.counts.floor_strip || 0);
+      // Only strip off a surface that is being counted comes off it.
+      const counted = (k) => hasAll || c2Shapes.some((cs2) => `${cs2.only}_strip` === k);
+      const deduct = Object.fromEntries(["wall_strip", "ceiling_strip", "floor_strip"].map((k) => [k, counted(k) ? row.counts[k] || 0 : 0]));
+      const c2Deduct = deduct.wall_strip + deduct.ceiling_strip + deduct.floor_strip;
       const c2Net = c2Surface - c2Deduct;
       // D1.3 — the working string must reflect the H actually used per shape. A single group at
       // the room's own ceiling height keeps the original compact form; any height override (D1.5)
       // switches to a per-group breakdown so the string stays hand-reproducible (never claim
       // "×(2+2.4H)" for a shape that was actually costed at a different H).
       const singleRoomGroup = groupEntries.length === 1 && groupEntries[0][0] === row.ch;
+      const onlyWords = [...new Set(c2Shapes.map((cs2) => cs2.only))];
       let c2Working;
       if (!c2Shapes.length) {
         c2Working = "no Condition 2 zone drawn";
@@ -783,19 +859,22 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         const parts = groupEntries.map(([h, group]) => {
           const label = group.length > 1 ? `[${group.map((g) => g.txt).join("+")}]` : group[0].txt;
           const gFp = round2(unionAreaPx(group.map((g) => outlineOf(g.s))) * rowScale * rowScale);
+          if (typeof h === "string") return `${label} = ${gFp} m² ${h} only`;
           return `${label} fp=${gFp} ×(2+${h}H) = ${round2(gFp * (2 + h))}`;
         });
         c2Working = `${parts.join(" + ")} → surface Σ = ${round2(c2Surface)} → −(${round2(c2Deduct)}) = ${round2(c2Net)}`;
       }
       row.c2 = {
-        shapes: c2Shapes.map(({ s, w, l, m2, h_override }) => ({ w, l, ...(isPoly(s) ? { sides: s.pts.length } : {}), m2, h_override })),
+        shapes: c2Shapes.map(({ s, w, l, m2, h_override, only }) => ({ w, l, ...(isPoly(s) ? { sides: s.pts.length } : {}), m2, h_override,
+          ...(only ? { surfaces: only } : {}) })),
         footprint_m2: round2(c2Footprint), overlap_netted: overlapNetted,
-        ceiling_height: row.ch, factor: singleRoomGroup ? `(2 + ${row.ch}H)` : "(2 + H) per shape group — see height_groups / working",
+        ceiling_height: row.ch, factor: singleRoomGroup ? `(2 + ${row.ch}H)`
+          : !hasAll ? `${onlyWords.join(" + ")} only (area once, no walls)` : "(2 + H) per shape group — see height_groups / working",
         height_groups: heightGroups,
         surface_m2: round2(c2Surface),
-        deductions: { wall_strip: round2(row.counts.wall_strip || 0),
-                      ceiling_strip: round2(row.counts.ceiling_strip || 0),
-                      floor_strip: round2(row.counts.floor_strip || 0) },
+        deductions: { wall_strip: round2(deduct.wall_strip),
+                      ceiling_strip: round2(deduct.ceiling_strip),
+                      floor_strip: round2(deduct.floor_strip) },
         net_m2: round2(c2Net),
         working: c2Working,
       };
@@ -811,7 +890,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       // the operator to confirm it is not a double-height space. The gross (surface, deductions)
       // keeps its true values for audit. WITHOUT the signature, net <= 0 is still the double-height
       // / stairwell case: the real negative number is exported and C2_NET_NOT_POSITIVE hard-errors.
-      row.fullStrip = c2Shapes.length > 0 && round2(c2Net) <= 0 &&
+      row.fullStrip = hasAll && round2(c2Net) <= 0 &&
         round2(row.counts.wall_strip || 0) > 0 && round2(row.counts.ceiling_strip || 0) > 0;
       if (row.fullStrip) {
         row.c2.net_m2 = 0;
@@ -1133,6 +1212,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       v7_8_model: "v7.8 (Jordan rulings 9 Oct to 27 Nov 2026) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (3) findings: top-level [{kind, room, floor, x, y}] for the assessment-findings markers (finding_moisture, finding_fungal_room_air, finding_fungal_cavity, finding_fungal_surface, finding_thermal); x, y in plan px of that floor. NEVER equipment, never counted in any *_count, never priced. (5) void_type may be \"subfloor\" (Subfloor void room, badge SUBFLOOR). (6) rooms[].containment_barriers[].method \"zip_wall\" | \"tape_seal\" (tape seal = a door taped shut airtight, not a thoroughfare; price list containment_tape_seal_each, CONT7); absent on older exports = zip wall. (7) window_ac_count per room (where markers exist) and on property, beside the split AC counts: a disused window unit is contained in situ, no line. (9) rooms[].floor_covering_label beside floor_covering_detail, and rooms[].floor_strip.shapes[] {w, l, m2, floor_covering_detail, floor_covering_label}; the priced value floor_covering_type is unchanged. (10a) rooms[].circuit_board_isolation (bool; only a void room can be true) = electrical_isolation_each.roof_void_circuit_board_isolation; void rooms no longer offer the per-fitting tick. New flags: ISO_COUNT_MISSING (ERROR), VOID_ROOM_FITTING_ISO (FLAG), FINDING_NO_ROOM (FLAG), ROOM_NAME_UNCLOSED_BRACKET (FLAG).",
       v7_7_model: "v7.7 (Jordan 13 Nov 2026) — ADDITIVE: property.asbestos_tests (number) = how many asbestos identification tests when asbestos_testing is true, else 0. quantify_quote.py already reads it (asbestos_tests x asbestos_test_each; 0 = a quantity-0 line, count confirmed on site). Asbestos testing ticked with no count raises ASBESTOS_TEST_COUNT_NOT_SET (FLAG). markup_convention unchanged.",
       v7_6_model: "v7.6 (Jordan 13 Nov 2026) — property.contents_inventory RE-TYPED from boolean to \"included\" | \"optional\" | false. \"included\" = the inventory is priced in the base; \"optional\" = an #OPTIONAL# quote line; false = not selected (engine spec 19 default: optional). A job saved before v7.6 with true exports \"included\". Engine readiness: quantify_quote.py inventory_mode() (engine v7.59) reads true, \"included\" and \"optional\". markup_convention unchanged.",
+      v8_3_model: "v8.3 (Jordan 24 Dec 2026, BMLJ00885) — property.contents = {base: \"\" | customer | onsite_location | onsite_container | offsite | none, base_inventory, options: [onsite_location | onsite_container | offsite | inventory, in the order ticked]}; off-site storage always carries the inventory (an off-site base exports base_inventory true; an off-site option includes it). contents_packout, contents_inventory and contents_storage are derived from it. property.waste_method = skip | trailer | van | null; skip_bin is true only for a skip. condition2 shapes may carry surfaces 'ceiling' | 'floor': that one surface, area once, no walls, and only strip off that surface is deducted. New flags CONTENTS_CONFIRM_MAPPING and WASTE_METHOD_NOT_SET. markup_convention unchanged. Engine readiness: quantify_quote.py v8.45 reads contents and waste_method.",
       v7_5_model: "v7.5 (CO-2026-09-22-MARKUP) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (1) numeric boxes commit as typed — behavioural, no schema change. (2) Condition 2 first in the left bar — presentation only. (3) WALL-CAVITY INSULATION: rooms[].wall_strip.lines[].insulation_removal (bool; always false on a skirting-only line), rooms[].wall_insulation_removal_m2 = sum of the flagged lines' m² (length × that line's removal height), property.wall_insulation_removal_m2 = sum over rooms. It is NEVER part of property.insulation_removal (roof-void / strip-ceiling horizontal planes, netted, batts vs blown split). (4) rooms[].contingent = {shapes:[{w,l,m2}], m2, working}; contingent_m2 unchanged; thin contingent shapes now persist. (5) rooms[].containment_barriers = [{length_m, id, floor}] with len == containment_count ALWAYS; length_m null (+ flag CONTAINMENT_LENGTH_MISSING) only where the barrier's floor is uncalibrated. (6) FULL-STRIP SIGNATURE — C2 drawn, net <= 0, wall_strip_m2 > 0 AND ceiling_strip_m2 > 0 (floor not required): condition2_net_m2 / condition2_m2 / condition2.net_m2 CLAMPED TO 0, rooms[].full_strip and condition2.full_strip true, flag C2_FULL_STRIP_SIGNATURE (FLAG); surface and deductions keep the true gross. Without the signature, net <= 0 still exports the real negative number with C2_NET_NOT_POSITIVE (ERROR), unchanged. (7) property.ch true|false|null and property.rate_variant 'ch'|'non_ch'|null — an explicit Yes/No in the job header, never inferred from a name; unset raises CH_FLAG_NOT_SET (FLAG). job stays a string; ac_variant is not written. (8) reexported_from_project (bool) and project_saved_at (the PROJECT file's savedAt, or null): true when this file was recomputed from a PROJECT file via 'Open PROJECT.json → Export quantities'. Flag severities use the app's existing vocabulary: ERROR = do not price; FLAG = non-blocking, a human confirms.",
       rooms: exportRows.map((r) => {
         const rEq = eq.byRoom.get(r.roomId ?? null) || null;
@@ -1265,9 +1345,11 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // per-room containment_count is retained for backward compatibility).
         containment_zones: cz.zones,
         prv_areas: parseFloat(property.prv_areas) || 0,
-        contents_packout: !!property.contents_packout, contents_inventory: inventoryOfProperty(property) || false,
-        contents_storage: property.contents_storage,
-        skip_bin: !!property.skip_bin, asbestos_testing: !!property.asbestos_testing,
+        // v8.3 — the choice itself, then the old keys derived from it for older readers.
+        contents: contentsOf(property),
+        ...contentsAliases(contentsOf(property)),
+        waste_method: wasteOf(property) || null,
+        skip_bin: wasteOf(property) === "skip", asbestos_testing: !!property.asbestos_testing,
         // v7.7 — how many asbestos identification tests (suspect linings, pre-cutting). The engine prices
         // asbestos_tests x asbestos_test_each; 0 = count to be confirmed on site (a quantity-0 line).
         asbestos_tests: property.asbestos_testing ? (parseFloat(property.asbestos_tests) || 0) : 0,
@@ -1301,6 +1383,12 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // v7.5 item 7 — the choice is required; export proceeds with ch: null, loudly.
         ...(chOfProperty(property) === null
           ? [mkFlag("CH_FLAG_NOT_SET", "FLAG", 'FLAG — "Claims Hero job?" is NOT SET in the job header (next to the job name). Exported as property.ch: null / rate_variant: null — the CH electrical and plumbing rates cannot be selected until you choose Yes or No. It is never inferred from the client or project name.')]
+          : []),
+        ...(property.contents_mapped && hasContents(property)
+          ? [mkFlag("CONTENTS_CONFIRM_MAPPING", "FLAG", "FLAG — contents were set before the base and options lists existed and have been carried across. Check the Contents base and options, then press Confirm.")]
+          : []),
+        ...(!wasteOf(property) && exportRows.some((r) => ["wall_strip", "ceiling_strip", "floor_strip", "cabinetry"].some((k) => r.counts[k] > 0))
+          ? [mkFlag("WASTE_METHOD_NOT_SET", "FLAG", "FLAG — strip-out is drawn and no waste method is set (skip bin, waste trailer or van to workshop).")]
           : []),
         // v7.7 — testing ticked but no count: the quote can only carry a quantity-0 line.
         ...(property.asbestos_testing && !(parseFloat(property.asbestos_tests) > 0)
@@ -1440,13 +1528,15 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
         // v7.10 (Jordan 14 Dec 2026, BMLJ00879): the C2_SURFACE_OVER_STRIPPED flag (C2 surface over 6x the stripped
         // area) is REMOVED. It only ever fired on the intended scope (whole-room clean, local strip). The code is retired,
         // never reused.
-        ...roomRows().filter((r) => r.any && r.c2 && r.c2.shapes.length && !r.chSet)
+        ...roomRows().filter((r) => r.any && r.c2 && r.c2.shapes.length && r.c2NeedsHeight && !r.chSet)
           .map((r) => mkFlag("C2_NO_CEILING_HEIGHT", "ERROR",
             `ERROR — ${r.name}: Condition 2 zone drawn with NO ceiling height set. The surface has been computed at the 2.4 m default — set the real height or confirm 2.4 is correct.`,
             { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
         // v7.11 — a ceiling height of blank / 0 / text silently priced at 2.4 m (BMLJ00867, 10 Dec 2026:
         // a master bedroom saved as 0 after being 2.4). C2 rooms are already caught above.
-        ...roomRows().filter((r) => r.any && !r.isUnassigned && !r.chSet && !(r.c2 && r.c2.shapes.length))
+        ...roomRows().filter((r) => r.any && !r.isUnassigned && !r.chSet && !(r.c2 && r.c2.shapes.length && r.c2NeedsHeight)
+          // v8.3 — a room holding only one-surface cleans (a soffit, a deck) needs no height
+          && shapes.some((s) => s.room === r.roomId && !(s.cat === "condition2" && (s.c2Surfaces === "ceiling" || s.c2Surfaces === "floor"))))
           .map((r) => mkFlag("CEILING_HEIGHT_NOT_SET", "ERROR",
             `ERROR — ${r.name}: ceiling height is not set (blank, 0 or not a number). Wall heights and areas have been computed at the 2.4 m default — set the real height.`,
             { room: r.name, floor: floors.find((f) => f.id === r.floorId)?.name || "" })),
