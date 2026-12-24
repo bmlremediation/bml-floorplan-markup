@@ -1077,7 +1077,7 @@ export default function App() {
           }
           if (e.dash) {   // v8.1 — a wall with no zip: the swatch carries the plan's long dashes
             const my = cy + Math.round(fs * 0.2) + Math.round(fs * 0.175);
-            g.strokeStyle = "#fff"; g.lineWidth = Math.max(2, fs / 5); g.setLineDash([fs / 2, fs / 5]);
+            g.strokeStyle = "#fff"; g.lineWidth = Math.max(2, fs / 5); g.setLineDash(e.dash === "diffuser_seal" ? [fs / 2, fs / 8, fs / 8, fs / 8] : [fs / 2, fs / 5]);
             g.beginPath(); g.moveTo(cx, my); g.lineTo(cx + sw, my); g.stroke(); g.setLineDash([]);
           }
           if (e.insulation) {   // v7.5 item 3 — dashed white inner stroke, as on the plan

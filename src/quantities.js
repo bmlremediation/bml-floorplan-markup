@@ -219,10 +219,11 @@ export const CONTAIN_METHODS = [
   { value: "zip_wall",  label: "Zip wall" },
   { value: "no_zip",    label: "Wall with no zip" },
   { value: "tape_seal", label: "Tape seal (door, not a thoroughfare)" },
+  { value: "diffuser_seal", label: "Diffuser tape seal (ducted AC)" },   // v8.4
 ];
 export const containMethodOf = (s) => (CONTAIN_METHODS.some((m) => m.value === s?.containMethod) ? s.containMethod : "zip_wall");
 // canvas and scope-image dash pattern per method, in units of the line's own scale; zip wall is solid
-export const CONTAIN_DASH = { zip_wall: null, no_zip: [8, 3], tape_seal: [2, 4] };
+export const CONTAIN_DASH = { zip_wall: null, no_zip: [8, 3], tape_seal: [2, 4], diffuser_seal: [6, 2, 2, 2] };
 
 // ---------- v7.8 item 10(b) — a room name with an unclosed bracket ----------
 // BMLJ00831 exported "Living Room (N": the name was STORED cut (the PROJECT file held the same text),
@@ -353,7 +354,7 @@ export const keepDrawnShape = (s, zoom) => {
   return s.type === "rect" ? (s.w >= min && s.h >= min) : Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= min;
 };
 
-export const APP_VERSION = "v8.3";   // feeds the UI footer, export `source` and the scope-image footer
+export const APP_VERSION = "v8.4";   // feeds the UI footer, export `source` and the scope-image footer
 
 // ---------- edge snapping (v4.2) ----------
 // Shapes drawn by hand to visually abut are never numerically coincident. Measured on the real
@@ -618,7 +619,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
   const shapeLabel = (s) => {
     const sc = scaleOf(s);
     if (!sc) return "no scale";
-    if (s.cat === "containment") return `${fmt(lenOf(s))} m${({ tape_seal: " tape seal", no_zip: " no zip" })[containMethodOf(s)] || ""}`;   // v7.5 item 5 — eyeball the > 1.5 m cut; v7.8 method
+    if (s.cat === "containment") return `${fmt(lenOf(s))} m${({ tape_seal: " tape seal", no_zip: " no zip", diffuser_seal: " diffuser seal" })[containMethodOf(s)] || ""}`;   // v7.5 item 5 — eyeball the > 1.5 m cut; v7.8 method
     if (s.cat === "wall_strip" && s.skirtingOnly) return `${fmt(lenOf(s))} m skirting`;
     const q = qtyOf(s);
     if (isPoly(s)) {   // v8.0
@@ -1121,10 +1122,12 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       if (c.id === "containment") {
         const tape = cs.filter((s) => containMethodOf(s) === "tape_seal");
         const noZip = cs.filter((s) => containMethodOf(s) === "no_zip");
-        const zip = cs.length - tape.length - noZip.length;
+        const diff = cs.filter((s) => containMethodOf(s) === "diffuser_seal");
+        const zip = cs.length - tape.length - noZip.length - diff.length;
         if (zip) out.push({ color: c.color, kind: "line", label: c.label, text: `${zip} ×` });
         if (noZip.length) out.push({ color: c.color, kind: "line", dash: "no_zip", label: "Containment — wall with no zip", text: `${noZip.length} ×` });
         if (tape.length) out.push({ color: c.color, kind: "line", tapeSeal: true, label: "Containment — tape seal (door)", text: `${tape.length} ×` });
+        if (diff.length) out.push({ color: c.color, kind: "line", dash: "diffuser_seal", label: "Containment — diffuser tape seal", text: `${diff.length} ×` });
         continue;
       }
       if (noDims) text = "";
@@ -1213,6 +1216,7 @@ export function makeQuantities({ jobName = "", rooms = [], shapes = [], markers 
       v7_7_model: "v7.7 (Jordan 13 Nov 2026) — ADDITIVE: property.asbestos_tests (number) = how many asbestos identification tests when asbestos_testing is true, else 0. quantify_quote.py already reads it (asbestos_tests x asbestos_test_each; 0 = a quantity-0 line, count confirmed on site). Asbestos testing ticked with no count raises ASBESTOS_TEST_COUNT_NOT_SET (FLAG). markup_convention unchanged.",
       v7_6_model: "v7.6 (Jordan 13 Nov 2026) — property.contents_inventory RE-TYPED from boolean to \"included\" | \"optional\" | false. \"included\" = the inventory is priced in the base; \"optional\" = an #OPTIONAL# quote line; false = not selected (engine spec 19 default: optional). A job saved before v7.6 with true exports \"included\". Engine readiness: quantify_quote.py inventory_mode() (engine v7.59) reads true, \"included\" and \"optional\". markup_convention unchanged.",
       v8_3_model: "v8.3 (Jordan 24 Dec 2026, BMLJ00885) — property.contents = {base: \"\" | customer | onsite_location | onsite_container | offsite | none, base_inventory, options: [onsite_location | onsite_container | offsite | inventory, in the order ticked]}; off-site storage always carries the inventory (an off-site base exports base_inventory true; an off-site option includes it). contents_packout, contents_inventory and contents_storage are derived from it. property.waste_method = skip | trailer | van | null; skip_bin is true only for a skip. condition2 shapes may carry surfaces 'ceiling' | 'floor': that one surface, area once, no walls, and only strip off that surface is deducted. New flags CONTENTS_CONFIRM_MAPPING and WASTE_METHOD_NOT_SET. markup_convention unchanged. Engine readiness: quantify_quote.py v8.45 reads contents and waste_method.",
+      v8_4_model: "v8.4 (Jordan 24 Dec 2026) — rooms[].containment_barriers[].method may be 'diffuser_seal' (a ducted AC diffuser taped shut): priced flat per diffuser, never as a door tape seal. ADDITIVE; markup_convention unchanged. Engine readiness: quantify_quote.py v8.46.",
       v7_5_model: "v7.5 (CO-2026-09-22-MARKUP) — ADDITIVE ONLY: no key removed, renamed or re-typed; markup_convention unchanged. (1) numeric boxes commit as typed — behavioural, no schema change. (2) Condition 2 first in the left bar — presentation only. (3) WALL-CAVITY INSULATION: rooms[].wall_strip.lines[].insulation_removal (bool; always false on a skirting-only line), rooms[].wall_insulation_removal_m2 = sum of the flagged lines' m² (length × that line's removal height), property.wall_insulation_removal_m2 = sum over rooms. It is NEVER part of property.insulation_removal (roof-void / strip-ceiling horizontal planes, netted, batts vs blown split). (4) rooms[].contingent = {shapes:[{w,l,m2}], m2, working}; contingent_m2 unchanged; thin contingent shapes now persist. (5) rooms[].containment_barriers = [{length_m, id, floor}] with len == containment_count ALWAYS; length_m null (+ flag CONTAINMENT_LENGTH_MISSING) only where the barrier's floor is uncalibrated. (6) FULL-STRIP SIGNATURE — C2 drawn, net <= 0, wall_strip_m2 > 0 AND ceiling_strip_m2 > 0 (floor not required): condition2_net_m2 / condition2_m2 / condition2.net_m2 CLAMPED TO 0, rooms[].full_strip and condition2.full_strip true, flag C2_FULL_STRIP_SIGNATURE (FLAG); surface and deductions keep the true gross. Without the signature, net <= 0 still exports the real negative number with C2_NET_NOT_POSITIVE (ERROR), unchanged. (7) property.ch true|false|null and property.rate_variant 'ch'|'non_ch'|null — an explicit Yes/No in the job header, never inferred from a name; unset raises CH_FLAG_NOT_SET (FLAG). job stays a string; ac_variant is not written. (8) reexported_from_project (bool) and project_saved_at (the PROJECT file's savedAt, or null): true when this file was recomputed from a PROJECT file via 'Open PROJECT.json → Export quantities'. Flag severities use the app's existing vocabulary: ERROR = do not price; FLAG = non-blocking, a human confirms.",
       rooms: exportRows.map((r) => {
         const rEq = eq.byRoom.get(r.roomId ?? null) || null;
