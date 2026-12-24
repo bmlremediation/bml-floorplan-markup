@@ -22,7 +22,7 @@ import iconFindMould from "./assets/icon_finding_mould_growth.svg";
 import { ringColour } from "./dimErase.js";                              // v7.11 (PA-2026-12-14-04)
 import { makeClaudeApi } from "./claudeApi.js";
 import { CATS, LEFT_BAR_CATS, catById, keepDrawnShape, INSULATION_CATS, DEFAULT_PROPERTY, FLOOR_COVERINGS, floorCovById, MARKER_KINDS as MARKER_KINDS_BASE,
-         FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, inventoryOfProperty,
+         FIRST_FLOOR_ID, newFloor, migrateFloors, migrateProperty, migrateProjectFile, reexportFromProject, ReexportError, APP_VERSION, makeQuantities, CONTENTS_BASES, CONTENTS_OPTIONS, WASTE_METHODS, contentsStored, contentsOf, setContentsBase, toggleContentsOption, hasContents, wasteOf,
          FINDING_KINDS as FINDING_KINDS_BASE, CONTAIN_METHODS, containMethodOf, CONTAIN_DASH, voidBadge, isArea } from "./quantities.js";
 import { toolForKey, isTypingTarget, buildChangeRequest } from "./appTools.js";
 import { setPaired, setCavityOwner } from "./wallPairs.js";
@@ -45,11 +45,6 @@ const ROOF_VOID_MODES = [
   { value: "none",             label: "None" },
   { value: "all_surfaces",     label: "All surfaces" },
   { value: "visibly_affected", label: "Visibly affected only" },
-];
-const STORAGE_MODES = [
-  { value: "none",    label: "None" },
-  { value: "onsite",  label: "Onsite" },
-  { value: "offsite", label: "Offsite" },
 ];
 // Cabinetry face-height presets (D1.4, Jordan ruling 26 Jul 2026 — perimeter × height).
 // "" = not yet selected (validation flag); "custom" is a UI-only sentinel, never priced itself.
@@ -1588,8 +1583,7 @@ export default function App() {
     parseFloat(property.air_mover_units) > 0 ||
     parseFloat(property.dbkii_days) > 0 || parseFloat(property.ac_ducted_units) > 0 ||
     parseFloat(property.ac_duct_removal_rooms) > 0 ||
-    parseFloat(property.prv_areas) > 0 || property.contents_packout || inventoryOfProperty(property) ||
-    property.skip_bin || property.asbestos_testing || property.contents_storage !== "none";
+    parseFloat(property.prv_areas) > 0 || hasContents(property) || wasteOf(property) || property.asbestos_testing;
 
   // ================= EDITOR =================
   return (
@@ -2061,6 +2055,18 @@ export default function App() {
                   )}
                   {sel.cat === "condition2" && (
                     <div style={st.row}>
+                      <span style={st.meta}>Surfaces:</span>
+                      <select style={{ ...st.selectEl, flex: 1, minWidth: 0 }} data-testid="c2-surfaces" value={sel.c2Surfaces || "all"}
+                        onChange={(e) => { pushUndo(); const v = e.target.value; setShapes((a) => a.map((s) => { if (s.id !== sel.id) return s;
+                          const n = { ...s }; if (v === "all") delete n.c2Surfaces; else n.c2Surfaces = v; return n; })); }}>
+                        <option value="all">all (floor, ceiling, walls)</option>
+                        <option value="ceiling">ceiling only</option>
+                        <option value="floor">floor only</option>
+                      </select>
+                    </div>
+                  )}
+                  {sel.cat === "condition2" && !sel.c2Surfaces && (
+                    <div style={st.row}>
                       <span style={st.meta}>Height override (m):</span>
                       <NumField key={sel.id} allowEmpty style={{ ...st.input, flex: 1 }} placeholder={`Room default (${roomCH(sel.room)})`} value={sel.c2H ?? ""}
                         onCommit={(v) => { pushUndo(); setShapes((a) => a.map((s) => s.id === sel.id ? { ...s, c2H: v } : s)); }} />
@@ -2208,25 +2214,53 @@ export default function App() {
                 </div>
               )}
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 3 }}>
-                {propCheckField("Contents packout", "contents_packout")}
-                {propCheckField("Skip bin", "skip_bin")}
                 {propCheckField("Asbestos testing", "asbestos_testing")}
               </div>
               {property.asbestos_testing && propNumField("Asbestos tests (count)", "asbestos_tests")}
               <div style={st.row}>
-                <span style={st.meta}>Contents inventory:</span>
-                <select style={{ ...st.selectEl, flex: 1 }} value={inventoryOfProperty(property)} onChange={(e) => setProp("contents_inventory", e.target.value)}>
-                  <option value="">not selected</option>
-                  <option value="included">included (base price)</option>
-                  <option value="optional">optional</option>
+                <span style={st.meta}>Waste:</span>
+                <select style={{ ...st.selectEl, flex: 1, minWidth: 0 }} data-testid="waste-sel" value={wasteOf(property)} onChange={(e) => setProp("waste_method", e.target.value)}>
+                  {WASTE_METHODS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
                 </select>
               </div>
-              <div style={st.row}>
-                <span style={st.meta}>Contents storage:</span>
-                <select style={{ ...st.selectEl, flex: 1 }} value={property.contents_storage} onChange={(e) => setProp("contents_storage", e.target.value)}>
-                  {STORAGE_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                </select>
-              </div>
+              {(() => {
+                const chosen = contentsOf(property), stored = contentsStored(property);
+                const save = (c) => setProperty((p) => ({ ...p, contents: c, contents_mapped: false }));
+                return (
+                  <>
+                    <div style={st.row}>
+                      <span style={st.meta}>Contents base:</span>
+                      <select style={{ ...st.selectEl, flex: 1, minWidth: 0 }} data-testid="contents-base" value={chosen.base} onChange={(e) => save(setContentsBase(stored, e.target.value))}>
+                        {CONTENTS_BASES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                      </select>
+                    </div>
+                    <label style={{ display: "flex", gap: 5, alignItems: "center", fontSize: 11.5 }}>
+                      <input type="checkbox" data-testid="contents-base-inventory" checked={chosen.base_inventory} disabled={chosen.base === "offsite"}
+                        onChange={(e) => save({ ...stored, base_inventory: e.target.checked })} />
+                      Inventory in the base price{chosen.base === "offsite" ? " (always with off-site)" : ""}
+                    </label>
+                    <div style={st.meta}>Contents options (numbered in the order ticked):</div>
+                    {CONTENTS_OPTIONS.map((o) => {
+                      const n = chosen.options.indexOf(o.value) + 1;
+                      const off = o.value === chosen.base || (o.value === "inventory" && chosen.base_inventory);
+                      return (
+                        <label key={o.value} style={{ display: "flex", gap: 5, alignItems: "center", fontSize: 11.5, opacity: off ? 0.45 : 1 }}>
+                          <input type="checkbox" data-testid={`contents-opt-${o.value}`} checked={n > 0} disabled={off}
+                            onChange={() => save(toggleContentsOption(stored, o.value))} />
+                          {n > 0 ? `Option ${n}: ` : ""}{o.label}
+                        </label>
+                      );
+                    })}
+                    {property.contents_mapped && hasContents(property) && (
+                      <div style={{ ...st.warn, fontSize: 11 }}>
+                        Carried across from the old contents ticks. Check it is right.
+                        <button style={{ ...btn(false), marginLeft: 6, padding: "1px 6px", fontSize: 10.5 }} data-testid="contents-confirm"
+                          onClick={() => save(stored)}>Confirm</button>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
               <div style={st.row}>
                 <span style={st.meta}>Roof void decon:</span>
                 <select style={{ ...st.selectEl, flex: 1 }} value={property.roof_void_mode} onChange={(e) => setProp("roof_void_mode", e.target.value)}>
@@ -2354,10 +2388,10 @@ export default function App() {
                   {parseFloat(property.prv_areas) > 0 && qline("PRV areas (incl. outdoor control)", property.prv_areas)}
                   {parseFloat(property.ac_ducted_units) > 0 && qline("AC ducted decontamination", property.ac_ducted_units)}
                   {parseFloat(property.ac_duct_removal_rooms) > 0 && qline("AC duct removal (rooms)", property.ac_duct_removal_rooms)}
-                  {property.contents_packout && qline("Contents packout", "✓")}
-                  {inventoryOfProperty(property) && qline("Contents inventory", inventoryOfProperty(property))}
-                  {property.contents_storage !== "none" && qline("Contents storage", property.contents_storage)}
-                  {property.skip_bin && qline("Skip bin", "✓")}
+                  {contentsOf(property).base && qline("Contents base", CONTENTS_BASES.find((b) => b.value === contentsOf(property).base)?.label)}
+                  {contentsOf(property).base_inventory && qline("Contents inventory", "in base")}
+                  {contentsOf(property).options.map((o, i) => qline(`Contents option ${i + 1}`, CONTENTS_OPTIONS.find((x) => x.value === o)?.label))}
+                  {wasteOf(property) && qline("Waste", WASTE_METHODS.find((w) => w.value === wasteOf(property))?.label)}
                   {property.asbestos_testing && qline("Asbestos testing", parseFloat(property.asbestos_tests) > 0 ? `${property.asbestos_tests} test(s)` : "count not set")}
                 </div>
               )}
